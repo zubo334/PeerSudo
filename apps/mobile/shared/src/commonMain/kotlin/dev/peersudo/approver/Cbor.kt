@@ -50,8 +50,9 @@ class CborWriter {
 }
 
 /**
- * Decodes one item into Long, ByteArray, String, List, Map<Long, Any> or Tagged,
- * rejecting trailing bytes, indefinite lengths, duplicate keys and deep nesting.
+ * Decodes one item into Long, ByteArray, String, List, Map<Long, Any>, Tagged
+ * or Boolean, rejecting trailing bytes, indefinite lengths, duplicate keys and
+ * deep nesting.
  */
 fun cborDecode(bytes: ByteArray): Any {
     val reader = CborReader(bytes)
@@ -87,6 +88,10 @@ private class CborReader(private val b: ByteArray) {
     fun read(depth: Int): Any {
         if (depth > 16) throw CborException("nested too deeply")
         val initial = u8().toInt()
+        when (initial) {
+            0xf4 -> return false
+            0xf5 -> return true
+        }
         val arg = argument(initial and 31)
         return when (initial ushr 5) {
             0 -> arg

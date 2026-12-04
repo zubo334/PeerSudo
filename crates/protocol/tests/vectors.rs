@@ -61,6 +61,7 @@ fn vectors() -> serde_json::Value {
             executable_digest: [0xab; 32],
             command_line: r#""C:\Windows\System32\whoami.exe" /groups "two words""#.into(),
             working_directory: r"C:\Users\me".into(),
+            listed: false,
         }),
         execution_identity: "requester_elevated".into(),
         ..request.clone()

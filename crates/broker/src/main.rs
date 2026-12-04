@@ -342,6 +342,7 @@ fn run_plan(svc: &Svc, token: &OwnedHandle, program: &str, args: &[String], cwd:
         executable: inspected.executable,
         executable_digest: inspected.digest,
         working_directory: inspected.cwd,
+        listed: false, // set by Broker::submit from the policy
     }))
 }
 

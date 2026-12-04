@@ -109,6 +109,9 @@ private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (Stri
             Card(onClick = { selected = p }, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
                     Text(p.request.operation.summary, style = MaterialTheme.typography.titleMedium)
+                    if ((p.request.operation as? Operation.ProcessRun)?.listed == false) {
+                        Text("ポリシーに登録されていないプログラム", color = MaterialTheme.colorScheme.error)
+                    }
                     Text("${p.pin.hostId}（${p.pin.deploymentId}）")
                     Text("残り ${secondsLeft(p)} 秒")
                 }
@@ -125,6 +128,14 @@ private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (Stri
                     when (val op = p.request.operation) {
                         is Operation.ServiceRestart -> Field("操作", "windows.service.restart ${op.serviceName}")
                         is Operation.ProcessRun -> {
+                            if (!op.listed) {
+                                Text(
+                                    "ホストのポリシーに登録されていないプログラムです。承認すると、任意のプログラムを管理者として動かすことになります。",
+                                    color = MaterialTheme.colorScheme.error,
+                                    style = MaterialTheme.typography.titleSmall,
+                                    modifier = Modifier.padding(bottom = 6.dp),
+                                )
+                            }
                             Text(
                                 "このプログラムを、要求したユーザーの管理者権限で実行します。何をするかは、実行ファイルとコマンドラインで判断してください。",
                                 color = MaterialTheme.colorScheme.error,

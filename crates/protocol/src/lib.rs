@@ -168,6 +168,9 @@ pub struct ProcessRun {
     /// The exact command line handed to CreateProcess.
     pub command_line: String,
     pub working_directory: String,
+    /// Whether the broker's local policy names this executable. False means it
+    /// is allowed only by `"*"`, and approvers are warned. Set by the broker.
+    pub listed: bool,
 }
 
 impl Operation {
@@ -198,7 +201,10 @@ impl fmt::Display for Operation {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Operation::ServiceRestart { service_name } => write!(f, "restart service {service_name}"),
-            Operation::ProcessRun(run) => write!(f, "run {} (in {})", run.command_line, run.working_directory),
+            Operation::ProcessRun(run) => {
+                let unlisted = if run.listed { "" } else { " [not in the host's policy]" };
+                write!(f, "run {} (in {}){unlisted}", run.command_line, run.working_directory)
+            }
         }
     }
 }
@@ -214,9 +220,10 @@ impl<C> Encode<C> for Operation {
                 e.map(2)?.u8(0)?.str(Self::SERVICE_RESTART)?.u8(1)?.str(service_name)?;
             }
             Operation::ProcessRun(run) => {
-                e.map(5)?.u8(0)?.str(Self::PROCESS_RUN)?;
+                e.map(6)?.u8(0)?.str(Self::PROCESS_RUN)?;
                 e.u8(2)?.str(&run.executable)?.u8(3)?.bytes(&run.executable_digest)?;
                 e.u8(4)?.str(&run.command_line)?.u8(5)?.str(&run.working_directory)?;
+                e.u8(6)?.bool(run.listed)?;
             }
         }
         Ok(())
@@ -227,8 +234,8 @@ impl<'b, C> Decode<'b, C> for Operation {
     fn decode(d: &mut Decoder<'b>, _: &mut C) -> Result<Self, minicbor::decode::Error> {
         use minicbor::decode::Error as E;
         let fields = d.map()?.ok_or_else(|| E::message("operation must be a definite map"))?;
-        let (mut kind, mut service, mut executable, mut digest, mut command_line, mut cwd) =
-            (None, None, None, None, None, None);
+        let (mut kind, mut service, mut executable, mut digest, mut command_line, mut cwd, mut listed) =
+            (None, None, None, None, None, None, None);
         for _ in 0..fields {
             match d.u32()? {
                 0 => kind = Some(d.str()?),
@@ -237,6 +244,7 @@ impl<'b, C> Decode<'b, C> for Operation {
                 3 => digest = Some(d.bytes()?),
                 4 => command_line = Some(d.str()?),
                 5 => cwd = Some(d.str()?),
+                6 => listed = Some(d.bool()?),
                 _ => return Err(E::message("unknown operation field")),
             }
         }
@@ -251,6 +259,7 @@ impl<'b, C> Decode<'b, C> for Operation {
                     .map_err(|_| E::message("executable digest must be 32 bytes"))?,
                 command_line: command_line.ok_or_else(missing)?.into(),
                 working_directory: cwd.ok_or_else(missing)?.into(),
+                listed: listed.ok_or_else(missing)?,
             })),
             _ => Err(E::message("unknown operation type")),
         }

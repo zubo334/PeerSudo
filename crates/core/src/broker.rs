@@ -386,9 +386,13 @@ impl Broker {
         &mut self.store
     }
 
-    pub fn submit(&mut self, caller: Caller, operation: Operation) -> Result<Submitted> {
+    pub fn submit(&mut self, caller: Caller, mut operation: Operation) -> Result<Submitted> {
         if !self.policy.allows(&caller.user_sid, &operation) {
             return Err(Error::Denied("local policy does not allow this operation"));
+        }
+        // Only the broker decides this; approvers trust it because the request is signed.
+        if let Operation::ProcessRun(run) = &mut operation {
+            run.listed = self.policy.names(&caller.user_sid, run);
         }
         let me = &self.store.me;
         let tx = self.store.db.transaction_with_behavior(TransactionBehavior::Immediate)?;

@@ -20,6 +20,7 @@ fn run(executable: &str) -> Operation {
         executable_digest: [9; 32],
         command_line: format!("\"{executable}\" /all"),
         working_directory: r"C:\".into(),
+        listed: false,
     })
 }
 
@@ -339,7 +340,9 @@ fn runs_are_signed_with_the_plan_and_the_elevated_identity() {
     let mut broker = host.start(Limits::default());
     let req = broker.submit(caller(), run(&WHOAMI.to_ascii_uppercase())).unwrap();
     let (signed, _) = proto::open::<ApprovalRequest>(&req.message, host.broker_key.verifying_key()).unwrap();
-    assert_eq!(signed.operation, run(&WHOAMI.to_ascii_uppercase()));
+    let Operation::ProcessRun(plan) = &signed.operation else { panic!("not a run") };
+    assert_eq!(plan.executable, WHOAMI.to_ascii_uppercase());
+    assert!(plan.listed, "the broker, not the client, marks a named executable as listed");
     assert_eq!(signed.execution_identity, "requester_elevated");
     assert_eq!(Limits::default().timeout_for(&signed.operation), Duration::from_secs(300));
 }

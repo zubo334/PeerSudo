@@ -55,6 +55,8 @@ process-run = {            ; an execution plan fixed by the broker before signin
   3: hash,                 ; SHA-256 of the executable's contents
   4: tstr,                 ; the exact command line passed to CreateProcess
   5: tstr,                 ; working directory: final path
+  6: bool,                 ; listed: the host's policy names this executable
+                           ; (false: allowed only by "*"; approvers are warned)
 }
 
 execution-identity =

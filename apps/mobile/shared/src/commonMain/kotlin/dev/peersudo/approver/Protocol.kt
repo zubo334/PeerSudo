@@ -119,12 +119,16 @@ sealed interface Operation {
         override val summary get() = "$serviceName を再起動"
     }
 
-    /** An execution plan the broker fixed before signing: exactly this runs. */
+    /**
+     * An execution plan the broker fixed before signing: exactly this runs.
+     * [listed] is false when the host's policy allows it only through "*".
+     */
     class ProcessRun(
         val executable: String,
         val executableDigest: ByteArray,
         val commandLine: String,
         val workingDirectory: String,
+        val listed: Boolean,
     ) : Operation {
         override val summary get() = "${executable.substringAfterLast('\\')} を管理者として実行"
     }
@@ -132,7 +136,13 @@ sealed interface Operation {
     companion object {
         fun decode(m: Map<Long, Any>): Operation = when (val type = m[0L]) {
             "windows.service.restart" -> ServiceRestart(m.text(1))
-            "windows.process.run" -> ProcessRun(m.text(2), m.bytes(3, 32), m.text(4), m.text(5))
+            "windows.process.run" -> ProcessRun(
+                m.text(2),
+                m.bytes(3, 32),
+                m.text(4),
+                m.text(5),
+                m[6L] as? Boolean ?: throw ProtocolException("field 6 must be a boolean"),
+            )
             else -> throw ProtocolException("unknown operation $type")
         }
     }

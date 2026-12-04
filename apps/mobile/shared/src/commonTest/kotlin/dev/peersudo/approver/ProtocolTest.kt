@@ -40,6 +40,7 @@ class ProtocolTest {
         assertContentEquals(ByteArray(32) { 0xab.toByte() }, run.executableDigest)
         assertEquals(""""C:\Windows\System32\whoami.exe" /groups "two words"""", run.commandLine)
         assertEquals("""C:\Users\me""", run.workingDirectory)
+        assertEquals(false, run.listed)
         assertEquals("requester_elevated", p.request.executionIdentity)
         assertContentEquals(bytes("run_request_digest"), p.digest)
         val rust = Protocol.parse(bytes("run_decision_approve"))

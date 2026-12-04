@@ -1,7 +1,7 @@
 use std::path::Path;
 use std::time::Duration;
 
-use peersudo_protocol::Operation;
+use peersudo_protocol::{Operation, ProcessRun};
 use serde::Deserialize;
 
 /// `peersudo.toml`, readable only by administrators and the broker service.
@@ -58,6 +58,51 @@ impl Policy {
                     }
                 }
         })
+    }
+
+    /// Whether a rule names this executable outright, rather than allowing it only through `"*"`.
+    pub fn names(&self, caller_sid: &str, run: &ProcessRun) -> bool {
+        self.rules.iter().any(|r| {
+            r.operation == Operation::PROCESS_RUN
+                && r.callers.iter().any(|c| c.eq_ignore_ascii_case(caller_sid))
+                && r.executables.iter().any(|e| e.eq_ignore_ascii_case(&run.executable))
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run(executable: &str) -> ProcessRun {
+        ProcessRun {
+            executable: executable.into(),
+            executable_digest: [0; 32],
+            command_line: String::new(),
+            working_directory: String::new(),
+            listed: false,
+        }
+    }
+
+    #[test]
+    fn star_allows_anything_but_names_only_what_is_listed() {
+        let rule = |executables: &[&str]| Rule {
+            operation: Operation::PROCESS_RUN.into(),
+            callers: vec!["S-1-5-21-1".into()],
+            services: vec![],
+            executables: executables.iter().map(|s| s.to_string()).collect(),
+        };
+        let star = Policy { revision: 1, rules: vec![rule(&["*", r"C:\Windows\System32\whoami.exe"])] };
+        let listed = run(r"c:\windows\system32\WHOAMI.exe");
+        let other = run(r"C:\Tools\any.exe");
+        assert!(star.allows("S-1-5-21-1", &Operation::ProcessRun(listed.clone())));
+        assert!(star.allows("S-1-5-21-1", &Operation::ProcessRun(other.clone())));
+        assert!(star.names("S-1-5-21-1", &listed));
+        assert!(!star.names("S-1-5-21-1", &other));
+        assert!(!star.allows("S-1-5-21-2", &Operation::ProcessRun(other.clone())));
+
+        let strict = Policy { revision: 1, rules: vec![rule(&[r"C:\Windows\System32\whoami.exe"])] };
+        assert!(!strict.allows("S-1-5-21-1", &Operation::ProcessRun(other)));
     }
 }
 
