@@ -143,7 +143,7 @@ private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (Stri
                             )
                             Field("実行ファイル", op.executable)
                             Field("ファイルの指紋（SHA-256）", hexEncode(op.executableDigest).take(16))
-                            Field("コマンドライン", op.commandLine)
+                            Field("コマンドライン", wrapAtSpaces(op.commandLine))
                             Field("作業フォルダ", op.workingDirectory)
                         }
                     }
@@ -190,6 +190,23 @@ private suspend fun decide(keys: ApproverKeys, settings: AppSettings, p: Pending
     }
 }
 
+/**
+ * Lets a command line wrap only at whitespace, so `/groups` never shows as `/` and `groups`:
+ * an invisible word joiner (U+2060) goes beside ASCII punctuation inside a word.
+ * A word longer than the line still breaks, mid-word.
+ */
+internal fun wrapAtSpaces(s: String) = buildString {
+    s.forEachIndexed { i, c ->
+        val prev = s.getOrNull(i - 1)
+        if (prev != null && !prev.isWhitespace() && !c.isWhitespace() && (prev.isAsciiPunctuation() || c.isAsciiPunctuation())) {
+            append(Char(0x2060))
+        }
+        append(c)
+    }
+}
+
+private fun Char.isAsciiPunctuation() = this in '!'..'/' || this in ':'..'@' || this in '['..'`' || this in '{'..'~'
+
 @Composable
 private fun Field(name: String, value: String) {
     Text(name, style = MaterialTheme.typography.labelMedium)
@@ -206,18 +223,27 @@ private fun ago(atMillis: Long): String {
     }
 }
 
+private class Outcome(val text: String, val final: Boolean)
+
+private suspend fun outcome(settings: AppSettings, h: HistoryEntry): Outcome = runCatching {
+    val pin = settings.pins.firstOrNull { it.deploymentId == h.deploymentId && it.hostId == h.hostId }
+        ?: return@runCatching Outcome("broker が登録されていません", final = true)
+    val receipt = latestReceipt(pin, Relay(settings.relayUrl).receipts(h.requestId))
+        ?: return@runCatching Outcome("結果待ち", final = false)
+    Outcome(receipt.state + (receipt.detail?.let { ": $it" } ?: ""), receipt.isTerminal)
+}.getOrElse { Outcome("結果を取得できません", final = false) }
+
 @Composable
 private fun HistoryScreen(settings: AppSettings) {
     val history = remember { settings.history }
-    var outcomes by remember { mutableStateOf(emptyMap<String, String>()) }
+    var outcomes by remember { mutableStateOf(emptyMap<String, Outcome>()) }
+    // ponytail: polls every 3 s while this screen is shown and a result can still change.
     LaunchedEffect(Unit) {
-        outcomes = history.associate { h ->
-            h.requestId to runCatching {
-                val pin = settings.pins.firstOrNull { it.deploymentId == h.deploymentId && it.hostId == h.hostId }
-                    ?: return@runCatching "broker が登録されていません"
-                val receipt = latestReceipt(pin, Relay(settings.relayUrl).receipts(h.requestId)) ?: return@runCatching "結果待ち"
-                receipt.state + (receipt.detail?.let { ": $it" } ?: "")
-            }.getOrElse { "結果を取得できません" }
+        while (true) {
+            val open = history.filter { outcomes[it.requestId]?.final != true }
+            if (open.isEmpty()) break
+            outcomes = outcomes + open.associate { it.requestId to outcome(settings, it) }
+            delay(3_000)
         }
     }
     if (history.isEmpty()) Text("まだ承認・拒否した要求はありません。")
@@ -227,7 +253,7 @@ private fun HistoryScreen(settings: AppSettings) {
                 Column(Modifier.padding(12.dp)) {
                     Text(h.operation, style = MaterialTheme.typography.titleSmall)
                     Text("${h.hostId}・${if (h.approved) "承認" else "拒否"}・${ago(h.atMillis)}")
-                    Text("broker の記録: ${outcomes[h.requestId] ?: "確認中…"}")
+                    Text("broker の記録: ${outcomes[h.requestId]?.text ?: "確認中…"}")
                 }
             }
         }

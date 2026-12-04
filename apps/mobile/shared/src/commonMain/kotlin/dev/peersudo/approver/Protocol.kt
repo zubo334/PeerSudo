@@ -183,6 +183,9 @@ class ApprovalRequest(
 }
 
 class BrokerReceipt(val requestId: ByteArray, val revision: Long, val state: String, val detail: String?) {
+    /** As `State::is_terminal` in Rust: no later receipt will follow. */
+    val isTerminal get() = state !in setOf("pending", "dispatch_committed", "executing")
+
     companion object {
         fun decode(payload: ByteArray): BrokerReceipt {
             val m = Protocol.fields(payload, "broker_receipt")
