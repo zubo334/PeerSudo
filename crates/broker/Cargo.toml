@@ -1,0 +1,19 @@
+[package]
+name = "peersudo-broker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+clap.workspace = true
+hex.workspace = true
+peersudo-core.workspace = true
+peersudo-protocol.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-service.workspace = true
+windows-sys.workspace = true

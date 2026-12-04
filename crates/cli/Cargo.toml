@@ -1,0 +1,11 @@
+[package]
+name = "peersudo"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+clap.workspace = true
+peersudo-core.workspace = true
+peersudo-protocol.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,102 @@
+; PeerSudo authorization protocol v1 (RFC 8610 CDDL).
+;
+; Every message below is the payload of a tagged COSE_Sign1 (RFC 9052):
+;   18([ protected: bstr .cbor { 1: -9, 4: bstr .size 32 }, {}, payload: bstr, signature: bstr .size 64 ])
+; - alg -9 is ESP256 (ECDSA P-256 with SHA-256, RFC 9864); kid (4) is the signer's key id.
+; - The protected header is exactly that map, in that order; the unprotected header is empty.
+; - The signature is r || s (64 bytes). Android Keystore returns DER: convert it.
+; - Sig_structure = ["Signature1", protected, h'', payload].
+;
+; Maps use small integer keys in ascending order, shortest-form integers and
+; definite lengths (RFC 8949 4.2.1). Absent optional fields are omitted, never null.
+; Verifiers hash and verify the bytes they received; they never re-encode.
+;
+; key-id         = SHA-256 of the SEC1 uncompressed public key (65 bytes, 0x04 || x || y)
+; request-digest = SHA-256 of the ApprovalRequest COSE payload bytes
+; decision-digest = SHA-256 of the whole ApprovalDecision COSE_Sign1 bytes
+
+id = bstr .size 16        ; CSPRNG
+hash = bstr .size 32
+unix-time = uint          ; seconds; for display and audit only, never for authorization
+
+approval-request = {       ; signed by the broker
+  0: 1,                    ; version
+  1: "approval_request",
+  2: tstr,                 ; deployment_id
+  3: tstr,                 ; host_id
+  4: hash,                 ; broker_key_id
+  5: id,                   ; broker_epoch, fresh per broker process
+  6: id,                   ; request_id
+  7: caller,
+  8: operation,
+  9: "delegated_service_account", ; execution_identity
+  10: uint,                ; policy_revision
+  11: uint,                ; trust_revision
+  12: unix-time,           ; issued_at
+  13: unix-time,           ; expires_at (the broker enforces its own monotonic deadline)
+}
+
+caller = {                 ; taken from the OS token by the broker, never from the client
+  0: tstr,                 ; user SID
+  ? 1: tstr,               ; logon SID
+  2: uint,                 ; session id
+}
+
+operation = {
+  0: "windows.service.restart",
+  1: tstr,                 ; service name
+}
+
+approval-decision = {      ; signed by an approver
+  0: 1,
+  1: "approval_decision",
+  2: tstr,                 ; deployment_id   } all copied from the verified request
+  3: tstr,                 ; host_id         }
+  4: hash,                 ; broker_key_id   }
+  5: id,                   ; broker_epoch    }
+  6: id,                   ; request_id      }
+  7: hash,                 ; request-digest
+  8: hash,                 ; approver key-id (must equal the COSE kid)
+  9: verdict,
+}
+
+verdict = 0 / 1            ; approve / reject
+
+broker-receipt = {         ; signed by the broker on every state change
+  0: 1,
+  1: "broker_receipt",
+  2: tstr,                 ; deployment_id
+  3: tstr,                 ; host_id
+  4: id,                   ; broker_epoch of the request
+  5: id,                   ; request_id
+  6: hash,                 ; request-digest
+  ? 7: hash,               ; decision-digest, once a decision was accepted
+  8: uint,                 ; revision, increments per transition
+  9: state,
+  ? 10: tstr,              ; detail
+}
+
+state = "pending" / "rejected" / "cancelled" / "expired" / "invalidated" /
+        "dispatch_committed" / "executing" / "not_executed" /
+        "succeeded" / "failed" / "execution_unknown"
+
+audit-event = {            ; signed by the broker; a hash chain per broker database
+  0: 1,
+  1: "audit_event",
+  2: tstr,                 ; deployment_id
+  3: tstr,                 ; host_id
+  4: uint,                 ; sequence, from 1 without gaps
+  5: hash,                 ; SHA-256 of the previous event's COSE_Sign1 (zeros for the first)
+  6: tstr,                 ; event type, e.g. "AUTHORIZATION_CONSUMED"
+  ? 7: id,                 ; request_id
+  8: id,                   ; epoch of the writing process
+  9: unix-time,
+  ? 10: tstr,              ; detail
+}
+
+enrollment-candidate = {   ; self-signed: proves possession of the key it carries
+  0: 1,
+  1: "enrollment_candidate",
+  2: bstr .size 65,        ; SEC1 uncompressed public key; COSE kid must be its key-id
+  3: tstr,                 ; label
+}

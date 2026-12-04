@@ -1,0 +1,10 @@
+/target/
+**/.gradle/
+**/build/
+**/local.properties
+**/google-services.json
+**/firebase-service-account.json
+*.sqlite*
+/deploy/compose/.env
+/deploy/compose/secrets/
+/dev-approver/

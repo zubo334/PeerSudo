@@ -1,0 +1,263 @@
+//! peersudo-relay: stores and forwards signed messages between brokers and
+//! approvers. It is untrusted by design: it authorizes nothing and verifies no
+//! signatures; it only parses enough to route. Access control is left to the
+//! network in front of it (Tailscale Serve).
+
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::http::StatusCode;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD as B64;
+use clap::Parser;
+use peersudo_protocol::{
+    self as proto, ApprovalDecision, ApprovalRequest, AuditEvent, BrokerReceipt, EnrollmentCandidate, Envelope, Id,
+};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+
+#[derive(Parser)]
+#[command(version, about = "PeerSudo approval relay")]
+struct Args {
+    #[arg(long, default_value = "127.0.0.1:8080")]
+    listen: String,
+    #[arg(long, default_value = "relay.sqlite")]
+    db: String,
+}
+
+// ponytail: one connection behind a mutex; move to a DB thread if requests ever queue up.
+type Db = Arc<Mutex<Connection>>;
+type ApiError = (StatusCode, String);
+type ApiResult<T> = Result<T, ApiError>;
+
+const SCHEMA: &str = "
+CREATE TABLE IF NOT EXISTS messages (
+    digest BLOB PRIMARY KEY,
+    kind TEXT NOT NULL,
+    request_id BLOB,
+    expires_at INTEGER,
+    terminal INTEGER NOT NULL DEFAULT 0,
+    message BLOB NOT NULL,
+    received_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS messages_by_request ON messages (request_id, kind);
+";
+
+#[derive(Deserialize)]
+struct Body {
+    message: String,
+}
+
+#[derive(Serialize)]
+struct Messages {
+    messages: Vec<String>,
+}
+
+#[derive(Serialize)]
+struct RequestEntry {
+    request_id: String,
+    message: String,
+}
+
+#[derive(Serialize)]
+struct Requests {
+    requests: Vec<RequestEntry>,
+}
+
+#[derive(Serialize)]
+struct One {
+    message: String,
+}
+
+fn bad(e: impl ToString) -> ApiError {
+    (StatusCode::BAD_REQUEST, e.to_string())
+}
+
+fn internal(e: rusqlite::Error) -> ApiError {
+    (StatusCode::INTERNAL_SERVER_ERROR, e.to_string())
+}
+
+fn lock(db: &Db) -> MutexGuard<'_, Connection> {
+    db.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn now_unix() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+fn parse_id(id: &str) -> ApiResult<Id> {
+    hex::decode(id).ok().and_then(|b| b.try_into().ok()).ok_or_else(|| bad("request id must be 32 hex digits"))
+}
+
+#[derive(Clone, Copy)]
+enum Kind {
+    Request,
+    Decision,
+    Receipt,
+    Audit,
+    Candidate,
+}
+
+impl Kind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Kind::Request => "request",
+            Kind::Decision => "decision",
+            Kind::Receipt => "receipt",
+            Kind::Audit => "audit",
+            Kind::Candidate => "candidate",
+        }
+    }
+}
+
+/// Routing fields only. Signatures are checked by brokers and approvers.
+struct Routing {
+    request_id: Option<Id>,
+    expires_at: Option<u64>,
+    terminal: bool,
+}
+
+fn routing(kind: Kind, bytes: &[u8]) -> Result<Routing, proto::Error> {
+    let env = Envelope::parse(bytes)?;
+    let mut r = Routing { request_id: None, expires_at: None, terminal: false };
+    match kind {
+        Kind::Request => {
+            let m: ApprovalRequest = env.decode()?;
+            (r.request_id, r.expires_at) = (Some(m.request_id), Some(m.expires_at));
+        }
+        Kind::Decision => r.request_id = Some(env.decode::<ApprovalDecision>()?.request_id),
+        Kind::Receipt => {
+            let m: BrokerReceipt = env.decode()?;
+            r.request_id = Some(m.request_id);
+            r.terminal = proto::State::parse(&m.state).is_some_and(proto::State::is_terminal);
+        }
+        Kind::Audit => r.request_id = env.decode::<AuditEvent>()?.request_id,
+        Kind::Candidate => {
+            env.decode::<EnrollmentCandidate>()?;
+        }
+    }
+    Ok(r)
+}
+
+/// Duplicate messages are ignored. That saves storage; it is not what stops
+/// replays, the broker's one-time consumption does.
+fn store(db: &Db, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<StatusCode> {
+    let bytes = B64.decode(body.message.trim()).map_err(bad)?;
+    let r = routing(kind, &bytes).map_err(bad)?;
+    if let Some(id) = path_id
+        && r.request_id != Some(parse_id(id)?)
+    {
+        return Err(bad("request id in the path does not match the message"));
+    }
+    let inserted = lock(db)
+        .execute(
+            "INSERT OR IGNORE INTO messages (digest, kind, request_id, expires_at, terminal, message, received_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![proto::sha256(&bytes), kind.as_str(), r.request_id, r.expires_at, r.terminal, bytes, now_unix()],
+        )
+        .map_err(internal)?;
+    Ok(if inserted == 1 { StatusCode::CREATED } else { StatusCode::OK })
+}
+
+fn list(db: &Db, kind: Kind, id: Option<Id>) -> ApiResult<Json<Messages>> {
+    let db = lock(db);
+    let mut stmt = db
+        .prepare(
+            "SELECT message FROM messages WHERE kind = ?1 AND (?2 IS NULL OR request_id = ?2) ORDER BY received_at, rowid",
+        )
+        .map_err(internal)?;
+    let rows = stmt
+        .query_map(params![kind.as_str(), id], |r| r.get::<_, Vec<u8>>(0))
+        .map_err(internal)?
+        .map(|m| m.map(|m| B64.encode(m)))
+        .collect::<rusqlite::Result<_>>()
+        .map_err(internal)?;
+    Ok(Json(Messages { messages: rows }))
+}
+
+async fn pending_requests(State(db): State<Db>) -> ApiResult<Json<Requests>> {
+    let db = lock(&db);
+    let mut stmt = db
+        .prepare(
+            "SELECT request_id, message FROM messages
+             WHERE kind = 'request' AND expires_at > ?1
+               AND request_id NOT IN (SELECT request_id FROM messages WHERE kind = 'receipt' AND terminal = 1)
+             ORDER BY received_at",
+        )
+        .map_err(internal)?;
+    let requests = stmt
+        .query_map([now_unix()], |r| {
+            Ok(RequestEntry { request_id: hex::encode(r.get::<_, Vec<u8>>(0)?), message: B64.encode(r.get::<_, Vec<u8>>(1)?) })
+        })
+        .map_err(internal)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(internal)?;
+    Ok(Json(Requests { requests }))
+}
+
+async fn one_request(State(db): State<Db>, Path(id): Path<String>) -> ApiResult<Json<One>> {
+    let message: Vec<u8> = lock(&db)
+        .query_row("SELECT message FROM messages WHERE kind = 'request' AND request_id = ?1", [parse_id(&id)?], |r| {
+            r.get(0)
+        })
+        .optional()
+        .map_err(internal)?
+        .ok_or((StatusCode::NOT_FOUND, "no such request".into()))?;
+    Ok(Json(One { message: B64.encode(message) }))
+}
+
+#[tokio::main]
+async fn main() -> anyhow::Result<()> {
+    let args = Args::parse();
+    let conn = Connection::open(&args.db)?;
+    conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
+    conn.pragma_update(None, "synchronous", "FULL")?;
+    conn.execute_batch(SCHEMA)?;
+    let db: Db = Arc::new(Mutex::new(conn));
+
+    let app = Router::new()
+        .route("/v1/health", get(|| async { "ok" }))
+        .route(
+            "/v1/requests",
+            post(|State(db): State<Db>, Json(b): Json<Body>| async move { store(&db, Kind::Request, None, b) })
+                .get(pending_requests),
+        )
+        .route("/v1/requests/{id}", get(one_request))
+        .route(
+            "/v1/requests/{id}/decisions",
+            post(|State(db): State<Db>, Path(id): Path<String>, Json(b): Json<Body>| async move {
+                store(&db, Kind::Decision, Some(&id), b)
+            })
+            .get(|State(db): State<Db>, Path(id): Path<String>| async move {
+                list(&db, Kind::Decision, Some(parse_id(&id)?))
+            }),
+        )
+        .route(
+            "/v1/requests/{id}/receipts",
+            post(|State(db): State<Db>, Path(id): Path<String>, Json(b): Json<Body>| async move {
+                store(&db, Kind::Receipt, Some(&id), b)
+            })
+            .get(|State(db): State<Db>, Path(id): Path<String>| async move {
+                list(&db, Kind::Receipt, Some(parse_id(&id)?))
+            }),
+        )
+        .route(
+            "/v1/audit/events",
+            post(|State(db): State<Db>, Json(b): Json<Body>| async move { store(&db, Kind::Audit, None, b) }),
+        )
+        .route(
+            "/v1/enrollment/candidates",
+            post(|State(db): State<Db>, Json(b): Json<Body>| async move { store(&db, Kind::Candidate, None, b) })
+                .get(|State(db): State<Db>| async move { list(&db, Kind::Candidate, None) }),
+        )
+        .layer(DefaultBodyLimit::max(64 * 1024))
+        .with_state(db);
+
+    let listener = tokio::net::TcpListener::bind(&args.listen).await?;
+    eprintln!("relay listening on {}", args.listen);
+    axum::serve(listener, app).await?;
+    Ok(())
+}
