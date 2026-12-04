@@ -158,7 +158,9 @@ fn request(command: Command) -> Result<ClientRequest, String> {
                 }
             };
             if summary.is_none() && Script::needs_summary(&text) {
-                return Err("the script is longer than 30 lines or 2000 characters: describe it with --summary".into());
+                return Err("the script is longer than 30 lines or 2000 characters: describe it with --summary, \
+                            given before the script (anything after the script is passed to it)"
+                    .into());
             }
             let interpreter = match with {
                 Some(program) => resolve(&program)?,

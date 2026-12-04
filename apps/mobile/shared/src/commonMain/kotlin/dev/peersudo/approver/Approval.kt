@@ -24,8 +24,15 @@ class Pin(
         /** The identity token is base64 of the JSON, so it survives copy and paste through shells. */
         fun fromToken(token: String): Pin =
             json.decodeFromString<Pin>(Base64.decode(token.trim()).decodeToString()).also { Protocol.checkPublicKey(it.brokerKey) }
+
+        /** The Relay URL `peersudo-broker identity --relay` put in the token, if any. */
+        fun relayIn(token: String): String? =
+            json.decodeFromString<RelayHint>(Base64.decode(token.trim()).decodeToString()).relay
     }
 }
+
+@Serializable
+private class RelayHint(val relay: String? = null)
 
 class Pending(val pin: Pin, val requestId: String, val request: ApprovalRequest, val digest: ByteArray)
 

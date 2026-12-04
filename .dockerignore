@@ -1,0 +1,5 @@
+# Only the Rust workspace goes into a build: never keys, service accounts or databases.
+*
+!Cargo.toml
+!Cargo.lock
+!crates/

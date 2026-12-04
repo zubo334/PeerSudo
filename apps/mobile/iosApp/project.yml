@@ -16,6 +16,7 @@ targets:
         UILaunchScreen: {}
         CADisableMinimumFrameDurationOnPhone: true
         NSFaceIDUsageDescription: 承認・拒否と端末の登録に署名するために使います。
+        NSCameraUsageDescription: broker の QR コードを読み取るために使います。
         NSAppTransportSecurity:
           # Plain HTTP only to a relay on the local network (e.g. the simulator's host).
           NSAllowsLocalNetworking: true

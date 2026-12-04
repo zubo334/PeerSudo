@@ -15,6 +15,6 @@ class MainActivity : FragmentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) askNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
-        setContent { App(AndroidApproverKeys(this), FcmPush(), Build.MODEL) }
+        setContent { App(AndroidApproverKeys(this), FcmPush(), CodeScanner(this), Build.MODEL) }
     }
 }

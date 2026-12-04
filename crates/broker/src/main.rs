@@ -64,7 +64,14 @@ enum Command {
     #[command(hide = true)]
     WorkerService,
     /// Prints the token an approver pins: deployment, host and broker public key.
-    Identity,
+    Identity {
+        /// Also put this Relay URL in the token; the app takes it if it has none yet.
+        #[arg(long)]
+        relay: Option<String>,
+        /// Also show the token as a QR code for the app to scan.
+        #[arg(long)]
+        qr: bool,
+    },
     #[command(subcommand)]
     Approver(ApproverCommand),
     /// Verifies signatures and hash links of the whole audit log.
@@ -119,7 +126,7 @@ fn main() -> Result<()> {
         Command::WorkerService => {
             winservice::run(WORKER_SERVICE_NAME, dir.join("worker-error.log"), || Ok(worker::serve()?))
         }
-        Command::Identity => identity(dir),
+        Command::Identity { relay, qr } => identity(dir, relay, qr),
         Command::Approver(cmd) => approver(dir, cmd),
         Command::AuditVerify => {
             let n = open_store(dir)?.verify_audit()?;
@@ -195,18 +202,48 @@ fn write_new(path: &Path, data: &[u8]) -> Result<()> {
     Ok(f.write_all(data)?)
 }
 
-fn identity(dir: &Path) -> Result<()> {
+fn identity(dir: &Path, relay: Option<String>, qr: bool) -> Result<()> {
     let config = load_config(dir)?;
     let key = load_key(dir)?;
     let public = key.verifying_key();
-    let pin = serde_json::json!({
+    let mut pin = serde_json::json!({
         "deployment_id": config.deployment_id,
         "host_id": config.host_id,
         "broker_public_key": B64.encode(proto::public_key_bytes(public)),
     });
+    if let Some(relay) = relay {
+        pin["relay"] = relay.into();
+    }
     // Base64 so the token survives shell quoting (Windows PowerShell strips the JSON's quotes).
-    println!("{}", B64.encode(pin.to_string()));
+    let token = B64.encode(pin.to_string());
+    if qr {
+        print_qr(&token)?;
+    }
+    println!("{token}");
     eprintln!("broker key fingerprint: {}", hex::encode(proto::key_id(public)));
+    Ok(())
+}
+
+/// Black modules on white whatever the terminal's colours, with the quiet zone
+/// scanners need: dark themes would otherwise print the code inverted.
+fn print_qr(text: &str) -> Result<()> {
+    use qrcode::render::unicode::Dense1x2;
+    use windows_sys::Win32::System::Console::{
+        ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode, GetStdHandle, STD_OUTPUT_HANDLE, SetConsoleMode,
+    };
+    // Windows Terminal always acts on colour codes; the classic console only when asked.
+    unsafe {
+        let (out, mut mode) = (GetStdHandle(STD_OUTPUT_HANDLE), 0);
+        if GetConsoleMode(out, &mut mode) != 0 {
+            SetConsoleMode(out, mode | ENABLE_VIRTUAL_TERMINAL_PROCESSING);
+        }
+    }
+    let code = qrcode::QrCode::with_error_correction_level(text, qrcode::EcLevel::L)
+        .map_err(|e| anyhow::anyhow!("QR code: {e}"))?;
+    let image = code.render::<Dense1x2>().dark_color(Dense1x2::Dark).light_color(Dense1x2::Light).quiet_zone(true).build();
+    for line in image.lines() {
+        println!("\x1b[30;107m{line}\x1b[0m");
+    }
     Ok(())
 }
 

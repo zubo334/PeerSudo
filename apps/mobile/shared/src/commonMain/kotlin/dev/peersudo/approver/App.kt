@@ -47,7 +47,7 @@ import kotlinx.coroutines.launch
 private fun nowSeconds() = Clock.System.now().epochSeconds
 
 @Composable
-fun App(keys: ApproverKeys, push: Push?, deviceName: String) {
+fun App(keys: ApproverKeys, push: Push?, scanner: QrScanner?, deviceName: String) {
     val settings = remember { AppSettings() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -70,7 +70,7 @@ fun App(keys: ApproverKeys, push: Push?, deviceName: String) {
                 when (tab) {
                     0 -> RequestsScreen(keys, settings, say)
                     1 -> HistoryScreen(settings)
-                    else -> SetupScreen(keys, push, settings, pushEnabled, deviceName, say)
+                    else -> SetupScreen(keys, push, scanner, settings, pushEnabled, deviceName, say)
                 }
             }
         }
@@ -306,6 +306,7 @@ private fun HistoryScreen(settings: AppSettings) {
 private fun SetupScreen(
     keys: ApproverKeys,
     push: Push?,
+    scanner: QrScanner?,
     settings: AppSettings,
     pushEnabled: Boolean,
     deviceName: String,
@@ -353,17 +354,38 @@ private fun SetupScreen(
                 TextButton(onClick = { settings.pins = pins - pin; pins = settings.pins }) { Text("外す") }
             }
         }
-        OutlinedTextField(token, { token = it }, label = { Text("peersudo-broker identity が出した文字列") }, modifier = Modifier.fillMaxWidth())
-        Button(onClick = {
-            runCatching { Pin.fromToken(token) }
+        val addBroker: (String) -> Unit = { text ->
+            runCatching { Pin.fromToken(text) }
                 .onSuccess { pin ->
                     settings.pins = pins.filterNot { it.keyId.contentEquals(pin.keyId) } + pin
                     pins = settings.pins
                     token = ""
-                    say("追加しました。broker の fingerprint: ${hexEncode(pin.keyId).take(16)}…")
+                    // Only fills an empty setting: one app talks to one Relay for every broker.
+                    val hint = Pin.relayIn(text)?.takeIf { settings.relayUrl.isEmpty() }
+                    if (hint != null) {
+                        settings.relayUrl = hint
+                        relay = hint
+                        push?.refresh()
+                    }
+                    val relayNote = if (hint != null) " Relay も $hint に設定しました。" else ""
+                    say("追加しました。broker の fingerprint: ${hexEncode(pin.keyId).take(16)}…$relayNote")
                 }
                 .onFailure { say("読み取れませんでした: ${it.message}") }
-        }) { Text("broker を追加") }
+        }
+        OutlinedTextField(token, { token = it }, label = { Text("peersudo-broker identity が出した文字列") }, modifier = Modifier.fillMaxWidth())
+        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            Button(onClick = { addBroker(token) }) { Text("broker を追加") }
+            scanner?.let {
+                OutlinedButton(onClick = {
+                    it.scan { text, error ->
+                        when {
+                            text != null -> addBroker(text)
+                            error != null -> say("QR コードを読めませんでした: $error")
+                        }
+                    }
+                }) { Text("QR コードを読み取る") }
+            }
+        }
     }
 }
 

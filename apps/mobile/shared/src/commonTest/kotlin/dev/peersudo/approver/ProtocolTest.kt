@@ -99,6 +99,9 @@ class ProtocolTest {
         val json = """{"broker_public_key":"${pin.brokerPublicKey}","deployment_id":"home","host_id":"my-pc"}"""
         val pinned = Pin.fromToken(Base64.encode(json.encodeToByteArray()))
         assertContentEquals(bytes("broker_key_id"), pinned.keyId)
+        assertNull(Pin.relayIn(Base64.encode(json.encodeToByteArray())))
+        val withRelay = json.dropLast(1) + ""","relay":"https://relay.example.ts.net"}"""
+        assertEquals("https://relay.example.ts.net", Pin.relayIn(Base64.encode(withRelay.encodeToByteArray())))
     }
 
     @Test

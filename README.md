@@ -20,7 +20,7 @@ peersudo invoke -c "Restart-Service sshd"
 |---|---|---|
 | `protocol` | CBOR メッセージと COSE_Sign1 (ESP256) | — |
 | `core` | ポリシー、状態機械（SQLite）、署名付きハッシュチェーンの監査ログ、IPC 型 | — |
-| `broker` (`peersudo-broker`) | 承認を検証して SCM 経由でサービスを再起動する Windows サービス | Trusted |
+| `broker` (`peersudo-broker`) | 承認を検証して操作を実行する Windows サービス。サービスの再起動は自分で、プログラムとスクリプトは同じ exe の Execution Worker（SYSTEM）が行う | Trusted |
 | `cli` (`peersudo`) | 要求を出して結果を待つ | Untrusted |
 | `transport` (`peersudo-transport`) | broker と Relay の間で署名済みメッセージを運ぶ | Untrusted |
 | `relay` (`peersudo-relay`) | メッセージを保存して中継する HTTP サーバー。FCM で承認端末を起こす | Untrusted |
@@ -28,6 +28,8 @@ peersudo invoke -c "Restart-Service sshd"
 
 `peersudo-dev-approver` は試験用の承認ツール。
 鍵はただのファイルで本人確認もないので、試験用のホストにしか登録しない。
+
+`deploy/` には、Relay のコンテナイメージ（`relay.Dockerfile`）と、Tailscale と組み合わせて動かす Docker Compose の構成（`compose/`）を置いた。
 
 ## 使い方
 
@@ -89,10 +91,42 @@ Relay は認証をしないので、Tailscale の ACL や Grants で接続でき
 省くとプッシュ通知は送らず、アプリは開いている間だけ Relay を確認する。
 通知には要求の中身を入れない（「承認待ちの要求がある」ことだけを伝える）。
 
+#### Docker Compose で立てる
+
+`deploy/compose` は、Relay と Tailscale を隣り合わせのコンテナで動かす。
+Relay は Tailscale のコンテナとネットワークを共有して `127.0.0.1:8080` で待ち、Tailscale が `https://<TS_HOSTNAME>.<tailnet>.ts.net` で HTTPS にして tailnet に出す。ホストにはポートを開けない。
+Tailscale はユーザー空間ネットワークで動くので、TUN デバイスや特権は要らない（Docker Desktop でも動く）。
+ただしこのモードでは、tailnet から来た接続がコンテナのループバックにも届くので、Relay の 8080 番にも tailnet から平文の HTTP で届く。
+通り道は WireGuard で暗号化され、届くのは tailnet の中だけなので、HTTPS と比べて見えるものは増えない。気になるなら、tailnet の ACL でこのノードには 443 番だけを許す。
+
+```sh
+cd deploy/compose
+cp .env.example .env                    # TS_AUTHKEY に Tailscale の認証キーを入れる
+mkdir secrets
+cp <サービスアカウント鍵>.json secrets/firebase-service-account.json
+docker compose up -d --build
+```
+
+- 認証キーは最初の起動にだけ使い、そのあとはボリュームに残るノードの状態で動く。tailnet で MagicDNS と HTTPS 証明書を有効にしておく。
+- Relay はコンテナの中で uid 65532 として動く。Linux のホストでは `secrets/firebase-service-account.json` をこの uid が読めるようにする（例: `sudo chown 65532 secrets/firebase-service-account.json`）。
+- プッシュ通知を使わないときは、`compose.yaml` の `--fcm-service-account` の2語と `secrets` を消す。
+- `.env` と `secrets/` は git に入らない。イメージのビルドに渡すのも `Cargo.*` と `crates/` だけ（`.dockerignore`）。
+- Relay の URL が変わるので、`peersudo-transport` の `--relay` とアプリの設定（`identity --qr --relay` で入れられる）を新しい URL にする。
+
 ### 4. 承認端末を登録する
 
-Android アプリでは「設定」タブで Relay の URL を保存し、「鍵を作る」「登録候補を Relay に送る」の順に進める。
-broker は `peersudo-broker identity` の文字列を「broker を追加」に貼って固定する。
+アプリでは、まずホストの管理者の端末で broker の QR コードを出し、「設定」タブの「QR コードを読み取る」で読む。
+
+```powershell
+peersudo-broker identity --qr --relay https://relay.example.ts.net
+```
+
+これで broker の公開鍵が固定され、アプリに Relay の URL がまだなければそれも入る。
+QR コードは Relay を通らないので、Relay が書き換えることはできない。
+読み取ったあとにアプリが出す fingerprint の先頭は、`identity` が出す `broker key fingerprint` の先頭と同じになる。
+QR を読めないときは、`identity` が最後の行に出す文字列を「broker を追加」に貼る（QR の中身と同じもの）。
+
+続けて「鍵を作る」「登録候補を Relay に送る」の順に進める。
 ホスト側の `candidates` と `approver add` は下の試験用ツールの場合と同じ。
 
 試験用ツールの場合:
@@ -216,8 +250,10 @@ peersudo invoke --with python.exe report.py --since 7d
 要約も署名され、承認画面で全文の上に出るが、書くのは要求する側で、本文と合っているかは誰も確かめない。承認する人は、要約を手がかりに本文を読む。
 
 ```powershell
-peersudo invoke setup-dev.ps1 --summary "開発用の Windows 機能を有効にし、Hyper-V を入れて再起動を予約する"
+peersudo invoke --summary "開発用の Windows 機能を有効にし、Hyper-V を入れて再起動を予約する" setup-dev.ps1
 ```
+
+`invoke` と `run` のオプションは、スクリプトやプログラムの名前より前に書く。名前より後ろは、すべてスクリプトやプログラムへの引数になる。
 
 ### 仕組み
 
@@ -238,7 +274,7 @@ peersudo invoke setup-dev.ps1 --summary "開発用の Windows 機能を有効に
 ## 承認アプリ
 
 `apps/mobile` は Kotlin Multiplatform で、画面（Compose Multiplatform）、CBOR・COSE、要求の検証、Relay との通信を `shared` の共通コードにまとめた。
-OS ごとに書いたのは、署名鍵と生体認証（Android は `shared/src/androidMain`、iOS は `iosApp/Sources`）と、Android のプッシュ通知（`androidApp`）だけ。
+OS ごとに書いたのは、署名鍵と生体認証（Android は `shared/src/androidMain`、iOS は `iosApp/Sources`）、QR コードの読み取り（Android は Google Code Scanner でカメラの権限が要らない、iOS は VisionKit）、Android のプッシュ通知（`androidApp`）だけ。
 署名鍵は P-256 で、使うたびに生体認証が要り、生体情報を登録し直すと無効になる。
 リリースビルドは、ハードウェアで守られない鍵を作らない（デバッグビルドではエミュレータやシミュレータ用に作れ、設定画面に警告が出る）。
 
@@ -289,8 +325,6 @@ Rust 側のテストはファイルと出力を比べるので、プロトコル
 ## まだ無いもの
 
 - 対話的な実行（実行中の入力、ConPTY）
-- Docker Compose と Tailscale のデプロイ構成
 - Relay の WebSocket / SSE（今はポーリング）
 - Android Key Attestation（broker は端末の鍵の保護を遠隔で確かめられない）
-- QR コードでの broker の固定（今は文字列を貼る）
 - iOS のプッシュ通知（APNs）

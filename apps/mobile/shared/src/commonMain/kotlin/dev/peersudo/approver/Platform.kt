@@ -29,6 +29,12 @@ interface ApproverKeys {
     fun sign(title: String, subtitle: String, message: ByteArray, done: (ByteArray?, String?) -> Unit)
 }
 
+/** Reads one QR code with the camera. */
+interface QrScanner {
+    /** [done] gets the code's text, or an error message; both null when the user cancels. */
+    fun scan(done: (String?, String?) -> Unit)
+}
+
 /** Push notifications (FCM on Android). Null where the app only polls. */
 interface Push {
     /** Starts registration; false when this build has no push setup. */
