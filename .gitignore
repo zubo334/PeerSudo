@@ -4,6 +4,8 @@
 **/local.properties
 **/google-services.json
 **/firebase-service-account.json
+**/keystore.properties
+*.jks
 *.sqlite*
 /deploy/compose/.env
 /deploy/compose/secrets/

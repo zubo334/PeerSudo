@@ -1,8 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
+<!-- Release: TLS only. The debug build overrides this to reach a relay on the dev machine. -->
 <network-security-config>
     <base-config cleartextTrafficPermitted="false" />
-    <!-- The emulator's alias for the host, so a relay on the dev machine works without TLS. -->
-    <domain-config cleartextTrafficPermitted="true">
-        <domain includeSubdomains="false">10.0.2.2</domain>
-    </domain-config>
 </network-security-config>

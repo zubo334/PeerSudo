@@ -295,6 +295,22 @@ cd apps\mobile
 adb install androidApp\build\outputs\apk\debug\androidApp-debug.apk
 ```
 
+#### リリースビルド
+
+署名の鍵は git に入れない。`apps/mobile/keystore.properties` があると、`:androidApp:assembleRelease` がその鍵で署名する（なければ署名なしの APK になる）。
+
+```properties
+storeFile=peersudo-release.jks
+storePassword=...
+keyAlias=peersudo
+keyPassword=...
+```
+
+`storeFile` は `apps/mobile` からの相対パス。鍵は `keytool -genkeypair -keystore peersudo-release.jks -storetype PKCS12 -alias peersudo -keyalg RSA -keysize 4096 -validity 10000 -dname "CN=PeerSudo Approver"` で作れる。
+鍵をなくすと、同じアプリとして更新できなくなる。入れ直しになると、端末の承認用の鍵も消えるので、作り直して broker に登録し直すことになる。鍵と `keystore.properties` は別の場所にも控えておく。
+
+リリースビルドは R8 で縮め、平文の HTTP を一切許さない。開発機の Relay に `10.0.2.2` で平文でつなげるのは debug ビルドだけ（`src/debug/res/xml/network_security_config.xml`）。
+
 ### iOS
 
 鍵は Secure Enclave に作り、Face ID / Touch ID で署名する。
