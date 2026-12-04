@@ -351,7 +351,11 @@ fn runs_are_signed_with_the_plan_and_the_elevated_identity() {
     // A script and the program's input are part of what the approver signs off on.
     let Operation::ProcessRun(mut scripted) = run(WHOAMI) else { unreachable!() };
     scripted.stdin = Some("y\n".into());
-    scripted.script = Some(proto::Script { path: r"C:\t\script.ps1".into(), text: "Remove-Item x\n".into() });
+    scripted.script = Some(proto::Script {
+        path: r"C:\t\script.ps1".into(),
+        text: "Remove-Item x\n".into(),
+        summary: Some("removes x".into()),
+    });
     let req = broker.submit(caller(), Operation::ProcessRun(scripted.clone())).unwrap();
     let (signed, _) = proto::open::<ApprovalRequest>(&req.message, host.broker_key.verifying_key()).unwrap();
     assert_eq!(signed.operation, Operation::ProcessRun(proto::ProcessRun { listed: true, ..scripted }));

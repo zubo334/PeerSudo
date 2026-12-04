@@ -63,6 +63,8 @@ process-run = {            ; an execution plan fixed by the broker before signin
                            ; under %SystemRoot%\SystemTemp\PeerSudo
     9: tstr,               ; its full text (the worker adds a BOM for PowerShell
                            ; and uses the OEM code page for cmd.exe)
+    ? 10: tstr,            ; the requester's summary, at most 500 characters;
+                           ; required over 30 lines or 2000 characters of text
   ),
 }
 

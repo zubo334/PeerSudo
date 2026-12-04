@@ -212,6 +212,13 @@ peersudo invoke --with python.exe report.py --since 7d
 インタプリタは CLI がはっきり選んで要求に入れ、broker は推測しない。ポリシーの `executables` はインタプリタの実行ファイルで照合する。
 出力の流し方、標準入力（`--stdin`）、制限時間は `peersudo run` と同じ。
 
+30 行または 2,000 文字を超えるスクリプトには、何をするかの要約を `--summary "..."`（500 文字まで）で付けなければならない。
+要約も署名され、承認画面で全文の上に出るが、書くのは要求する側で、本文と合っているかは誰も確かめない。承認する人は、要約を手がかりに本文を読む。
+
+```powershell
+peersudo invoke setup-dev.ps1 --summary "開発用の Windows 機能を有効にし、Hyper-V を入れて再起動を予約する"
+```
+
 ### 仕組み
 
 - broker は、コピーを置くパスを `C:\Windows\SystemTemp\PeerSudo\<乱数>\script.<拡張子>` に決め、そのパスをインタプリタに渡すコマンドラインと一緒に署名する。

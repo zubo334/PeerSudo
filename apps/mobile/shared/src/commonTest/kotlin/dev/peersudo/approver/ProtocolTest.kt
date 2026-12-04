@@ -45,6 +45,7 @@ class ProtocolTest {
         assertEquals("y\n", run.stdin)
         assertEquals(script, run.scriptPath)
         assertEquals("Restart-Service sshd\r\n# 再起動\r\n", run.scriptText)
+        assertEquals("sshd を再起動する", run.scriptSummary)
         assertEquals("requester_elevated", p.request.executionIdentity)
         assertContentEquals(bytes("run_request_digest"), p.digest)
         val rust = Protocol.parse(bytes("run_decision_approve"))

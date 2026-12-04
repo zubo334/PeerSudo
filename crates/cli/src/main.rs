@@ -9,7 +9,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Parser, Subcommand};
 use peersudo_core::ipc::{self, ClientRequest, Reply, Stream};
-use peersudo_protocol::State;
+use peersudo_protocol::{Script, State};
 
 #[derive(Parser)]
 #[command(version, about = "Run privileged operations after approval on another device")]
@@ -45,6 +45,10 @@ enum Command {
         /// PowerShell commands to run instead of a script file.
         #[arg(short = 'c', long = "command")]
         command: Option<String>,
+        /// What the script does, shown to the approver above it (required over
+        /// 30 lines or 2000 characters, at most 500 characters).
+        #[arg(long)]
+        summary: Option<String>,
         /// The script file (UTF-8) and its arguments; with -c, only arguments.
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
         script: Vec<String>,
@@ -140,7 +144,7 @@ fn request(command: Command) -> Result<ClientRequest, String> {
             let (cwd, stdin) = common.resolve()?;
             ClientRequest::Run { program, args: command[1..].to_vec(), cwd, stdin }
         }
-        Command::Invoke { common, with, command, mut script } => {
+        Command::Invoke { common, with, command, summary, mut script } => {
             let (text, extension, args) = match command {
                 Some(text) => (text, "ps1".to_string(), script),
                 None if script.is_empty() => return Err("give a script file or -c COMMANDS".into()),
@@ -153,12 +157,15 @@ fn request(command: Command) -> Result<ClientRequest, String> {
                     (text, extension.to_string(), script)
                 }
             };
+            if summary.is_none() && Script::needs_summary(&text) {
+                return Err("the script is longer than 30 lines or 2000 characters: describe it with --summary".into());
+            }
             let interpreter = match with {
                 Some(program) => resolve(&program)?,
                 None => default_interpreter(&extension)?,
             };
             let (cwd, stdin) = common.resolve()?;
-            ClientRequest::Invoke { interpreter, script: text, extension, args, cwd, stdin }
+            ClientRequest::Invoke { interpreter, script: text, extension, args, cwd, stdin, summary }
         }
     })
 }

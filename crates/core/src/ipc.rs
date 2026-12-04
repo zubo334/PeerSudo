@@ -31,7 +31,8 @@ pub enum ClientRequest {
     /// The broker resolves, hashes and fixes all of this before anyone approves it.
     Run { program: String, args: Vec<String>, cwd: String, stdin: Option<String> },
     /// Runs `script` with the `interpreter` program; `extension` (without the
-    /// dot, may be empty) is kept on the copy the interpreter reads.
+    /// dot, may be empty) is kept on the copy the interpreter reads. A long
+    /// script needs a `summary`.
     Invoke {
         interpreter: String,
         script: String,
@@ -39,6 +40,7 @@ pub enum ClientRequest {
         args: Vec<String>,
         cwd: String,
         stdin: Option<String>,
+        summary: Option<String>,
     },
 }
 

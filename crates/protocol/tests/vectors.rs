@@ -65,7 +65,11 @@ fn vectors() -> serde_json::Value {
             working_directory: r"C:\Users\me".into(),
             listed: false,
             stdin: Some("y\n".into()),
-            script: Some(Script { path: SCRIPT.into(), text: "Restart-Service sshd\r\n# 再起動\r\n".into() }),
+            script: Some(Script {
+                path: SCRIPT.into(),
+                text: "Restart-Service sshd\r\n# 再起動\r\n".into(),
+                summary: Some("sshd を再起動する".into()),
+            }),
         }),
         execution_identity: "requester_elevated".into(),
         ..request.clone()
@@ -125,6 +129,9 @@ fn vectors_verify() {
     let Operation::ProcessRun(r) = &run.operation else { panic!("not a run") };
     assert_eq!((r.working_directory.as_str(), r.stdin.as_deref()), (r"C:\Users\me", Some("y\n")));
     assert_eq!(r.script.as_ref().map(|s| s.path.as_str()), Some(SCRIPT));
+    assert_eq!(r.script.as_ref().and_then(|s| s.summary.as_deref()), Some("sshd を再起動する"));
+    assert!(!Script::needs_summary(&"x\n".repeat(30)) && Script::needs_summary(&"x\n".repeat(31)));
+    assert!(Script::needs_summary(&"x".repeat(2001)));
     let bare = ProcessRun { stdin: None, script: None, ..r.clone() };
     let reencoded = proto::encode(&ApprovalRequest { operation: Operation::ProcessRun(bare.clone()), ..run.clone() });
     let back: ApprovalRequest = minicbor::decode(&reencoded).unwrap();

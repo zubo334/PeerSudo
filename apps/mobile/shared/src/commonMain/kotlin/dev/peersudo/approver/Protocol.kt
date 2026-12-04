@@ -123,7 +123,8 @@ sealed interface Operation {
      * An execution plan the broker fixed before signing: exactly this runs.
      * [listed] is false when the host's policy allows it only through "*".
      * With a script, [executable] is its interpreter and the worker runs a copy
-     * of [scriptText] at [scriptPath].
+     * of [scriptText] at [scriptPath]. [scriptSummary] is the requester's own
+     * account of a long script: nothing checks it against the text.
      */
     class ProcessRun(
         val executable: String,
@@ -134,6 +135,7 @@ sealed interface Operation {
         val stdin: String?,
         val scriptPath: String?,
         val scriptText: String?,
+        val scriptSummary: String?,
     ) : Operation {
         private val program get() = executable.substringAfterLast('\\')
         override val summary get() =
@@ -149,8 +151,10 @@ sealed interface Operation {
         fun decode(m: Map<Long, Any>): Operation = when (val type = m[0L]) {
             "windows.service.restart" -> ServiceRestart(m.only(0, 1).text(1))
             "windows.process.run" -> {
-                m.only(0, 2, 3, 4, 5, 6, 7, 8, 9)
-                if ((8L in m) != (9L in m)) throw ProtocolException("a script needs both its path and its text")
+                m.only(0, 2, 3, 4, 5, 6, 7, 8, 9, 10)
+                if ((8L in m) != (9L in m) || (10L in m && 9L !in m)) {
+                    throw ProtocolException("a script needs its path and text, and a summary needs a script")
+                }
                 ProcessRun(
                     m.text(2),
                     m.bytes(3, 32),
@@ -160,6 +164,7 @@ sealed interface Operation {
                     if (7L in m) m.text(7) else null,
                     if (8L in m) m.text(8) else null,
                     if (9L in m) m.text(9) else null,
+                    if (10L in m) m.text(10) else null,
                 )
             }
             else -> throw ProtocolException("unknown operation $type")

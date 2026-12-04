@@ -182,6 +182,18 @@ pub struct ProcessRun {
 pub struct Script {
     pub path: String,
     pub text: String,
+    /// The requester's own account of what a long script does, shown above it.
+    /// Nothing checks it against the text.
+    pub summary: Option<String>,
+}
+
+impl Script {
+    pub const MAX_SUMMARY_CHARS: usize = 500;
+
+    /// Longer than about a phone screen, a script must come with a summary.
+    pub fn needs_summary(text: &str) -> bool {
+        text.lines().count() > 30 || text.chars().count() > 2000
+    }
 }
 
 impl Operation {
@@ -216,6 +228,9 @@ impl fmt::Display for Operation {
                 let unlisted = if run.listed { "" } else { " [not in the host's policy]" };
                 write!(f, "run {} (in {}){unlisted}", run.command_line, run.working_directory)?;
                 if let Some(script) = &run.script {
+                    if let Some(summary) = &script.summary {
+                        write!(f, "\n--- summary by the requester (not checked) ---\n{summary}")?;
+                    }
                     write!(f, "\n--- {} ---\n{}", script.path, script.text)?;
                 }
                 if let Some(stdin) = &run.stdin {
@@ -238,7 +253,9 @@ impl<C> Encode<C> for Operation {
                 e.map(2)?.u8(0)?.str(Self::SERVICE_RESTART)?.u8(1)?.str(service_name)?;
             }
             Operation::ProcessRun(run) => {
-                let fields = 6 + u64::from(run.stdin.is_some()) + 2 * u64::from(run.script.is_some());
+                let summary = run.script.as_ref().and_then(|s| s.summary.as_ref());
+                let fields =
+                    6 + u64::from(run.stdin.is_some()) + 2 * u64::from(run.script.is_some()) + u64::from(summary.is_some());
                 e.map(fields)?.u8(0)?.str(Self::PROCESS_RUN)?;
                 e.u8(2)?.str(&run.executable)?.u8(3)?.bytes(&run.executable_digest)?;
                 e.u8(4)?.str(&run.command_line)?.u8(5)?.str(&run.working_directory)?;
@@ -248,6 +265,9 @@ impl<C> Encode<C> for Operation {
                 }
                 if let Some(script) = &run.script {
                     e.u8(8)?.str(&script.path)?.u8(9)?.str(&script.text)?;
+                }
+                if let Some(summary) = summary {
+                    e.u8(10)?.str(summary)?;
                 }
             }
         }
@@ -261,7 +281,7 @@ impl<'b, C> Decode<'b, C> for Operation {
         let fields = d.map()?.ok_or_else(|| E::message("operation must be a definite map"))?;
         let (mut kind, mut service, mut executable, mut digest, mut command_line, mut cwd, mut listed) =
             (None, None, None, None, None, None, None);
-        let (mut stdin, mut script_path, mut script_text) = (None, None, None);
+        let (mut stdin, mut script_path, mut script_text, mut summary) = (None, None, None, None);
         for _ in 0..fields {
             match d.u32()? {
                 0 => kind = Some(d.str()?),
@@ -274,13 +294,14 @@ impl<'b, C> Decode<'b, C> for Operation {
                 7 => stdin = Some(d.str()?.to_string()),
                 8 => script_path = Some(d.str()?),
                 9 => script_text = Some(d.str()?),
+                10 => summary = Some(d.str()?.to_string()),
                 _ => return Err(E::message("unknown operation field")),
             }
         }
         let script = match (script_path, script_text) {
-            (Some(path), Some(text)) => Some(Script { path: path.into(), text: text.into() }),
-            (None, None) => None,
-            _ => return Err(E::message("a script needs both its path and its text")),
+            (Some(path), Some(text)) => Some(Script { path: path.into(), text: text.into(), summary }),
+            (None, None) if summary.is_none() => None,
+            _ => return Err(E::message("a script needs its path and text, and a summary needs a script")),
         };
         let missing = || E::message("operation field missing");
         match kind {

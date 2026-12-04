@@ -283,8 +283,9 @@ fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
     let plan = match request {
         ClientRequest::ServiceRestart { service_name } => Ok(Operation::service_restart(&service_name)),
         ClientRequest::Run { program, args, cwd, stdin } => run_plan(svc, &token, &program, &cwd, &args, stdin, None),
-        ClientRequest::Invoke { interpreter, script, extension, args, cwd, stdin } => {
-            run_plan(svc, &token, &interpreter, &cwd, &args, stdin, Some((script, extension)))
+        ClientRequest::Invoke { interpreter, script, extension, args, cwd, stdin, summary } => {
+            let script = ScriptRequest { text: script, extension, summary };
+            run_plan(svc, &token, &interpreter, &cwd, &args, stdin, Some(script))
         }
     };
     let operation = match plan {
@@ -340,9 +341,15 @@ fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
     watched
 }
 
+struct ScriptRequest {
+    text: String,
+    extension: String,
+    summary: Option<String>,
+}
+
 /// Turns what the CLI asked for into the plan the approver signs off on: the
 /// worker resolves and hashes the program and the working directory, and a
-/// script (text, extension) gets a fresh path for its copy.
+/// script gets a fresh path for its copy.
 fn run_plan(
     svc: &Svc,
     token: &OwnedHandle,
@@ -350,7 +357,7 @@ fn run_plan(
     cwd: &str,
     args: &[String],
     stdin: Option<String>,
-    script: Option<(String, String)>,
+    script: Option<ScriptRequest>,
 ) -> Result<Operation, String> {
     if !pipe::has_linked_elevation(token).map_err(|e| e.to_string())? {
         return Err("this shell has no separate elevated token to run with: it is already elevated \
@@ -363,12 +370,19 @@ fn run_plan(
     let inspected = svc.executor().inspect(program, cwd)?;
     let (command_line, script) = match script {
         None => (plan::command_line(&inspected.executable, args)?, None),
-        Some((text, _)) if text.len() > plan::MAX_SCRIPT => {
-            return Err(format!("the script may be at most {} KiB", plan::MAX_SCRIPT >> 10));
-        }
-        Some((text, extension)) => {
+        Some(ScriptRequest { text, extension, summary }) => {
+            if text.len() > plan::MAX_SCRIPT {
+                return Err(format!("the script may be at most {} KiB", plan::MAX_SCRIPT >> 10));
+            }
+            let summary = summary.map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            if summary.is_none() && Script::needs_summary(&text) {
+                return Err("the script is longer than 30 lines or 2000 characters: describe it with --summary".into());
+            }
+            if summary.as_ref().is_some_and(|s| s.chars().count() > Script::MAX_SUMMARY_CHARS) {
+                return Err(format!("the summary may be at most {} characters", Script::MAX_SUMMARY_CHARS));
+            }
             let path = plan::script_path(&extension)?;
-            (plan::script_command_line(&inspected.executable, &path, args)?, Some(Script { path, text }))
+            (plan::script_command_line(&inspected.executable, &path, args)?, Some(Script { path, text, summary }))
         }
     };
     Ok(Operation::ProcessRun(ProcessRun {

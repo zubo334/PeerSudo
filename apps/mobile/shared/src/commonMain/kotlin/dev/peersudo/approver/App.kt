@@ -143,6 +143,12 @@ private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (Stri
                             )
                             Field(if (op.scriptText != null) "インタプリタ" else "実行ファイル", reveal(op.executable))
                             Field("ファイルの指紋（SHA-256）", hexEncode(op.executableDigest).take(16))
+                            op.scriptSummary?.let {
+                                Text("要求者による要約（PeerSudo は本文と合っているかを確かめていません）", style = MaterialTheme.typography.labelMedium)
+                                Card(Modifier.fillMaxWidth().padding(vertical = 4.dp)) {
+                                    Text(reveal(it), Modifier.padding(8.dp))
+                                }
+                            }
                             op.scriptText?.let { Field("スクリプト（全文）", wrapAtSpaces(reveal(it))) }
                             Field("コマンドライン", wrapAtSpaces(reveal(op.commandLine)))
                             op.stdin?.let { Field("標準入力（全部）", wrapAtSpaces(reveal(it))) }
