@@ -8,3 +8,7 @@
 /deploy/compose/.env
 /deploy/compose/secrets/
 /dev-approver/
+**/.kotlin/
+**/xcuserdata/
+/apps/mobile/iosApp/*.xcodeproj/
+/apps/mobile/iosApp/Generated/

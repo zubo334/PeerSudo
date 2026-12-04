@@ -3,10 +3,12 @@
 //! signatures; it only parses enough to route. Access control is left to the
 //! network in front of it (Tailscale Serve).
 
+mod fcm;
+
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, Path, State};
+use axum::extract::{DefaultBodyLimit, FromRef, Path, State};
 use axum::http::StatusCode;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -26,10 +28,25 @@ struct Args {
     listen: String,
     #[arg(long, default_value = "relay.sqlite")]
     db: String,
+    /// Service account key of your Firebase project; without it no push notifications are sent.
+    #[arg(long)]
+    fcm_service_account: Option<String>,
 }
 
 // ponytail: one connection behind a mutex; move to a DB thread if requests ever queue up.
 type Db = Arc<Mutex<Connection>>;
+
+#[derive(Clone)]
+struct App {
+    db: Db,
+    fcm: Option<Arc<fcm::Fcm>>,
+}
+
+impl FromRef<App> for Db {
+    fn from_ref(app: &App) -> Db {
+        app.db.clone()
+    }
+}
 type ApiError = (StatusCode, String);
 type ApiResult<T> = Result<T, ApiError>;
 
@@ -44,11 +61,17 @@ CREATE TABLE IF NOT EXISTS messages (
     received_at INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS messages_by_request ON messages (request_id, kind);
+CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token TEXT NOT NULL, updated_at INTEGER NOT NULL);
 ";
 
 #[derive(Deserialize)]
 struct Body {
     message: String,
+}
+
+#[derive(Deserialize)]
+struct DeviceToken {
+    token: String,
 }
 
 #[derive(Serialize)]
@@ -144,7 +167,7 @@ fn routing(kind: Kind, bytes: &[u8]) -> Result<Routing, proto::Error> {
 
 /// Duplicate messages are ignored. That saves storage; it is not what stops
 /// replays, the broker's one-time consumption does.
-fn store(db: &Db, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<StatusCode> {
+fn store(db: &Db, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<(StatusCode, Routing)> {
     let bytes = B64.decode(body.message.trim()).map_err(bad)?;
     let r = routing(kind, &bytes).map_err(bad)?;
     if let Some(id) = path_id
@@ -159,7 +182,46 @@ fn store(db: &Db, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<St
             params![proto::sha256(&bytes), kind.as_str(), r.request_id, r.expires_at, r.terminal, bytes, now_unix()],
         )
         .map_err(internal)?;
-    Ok(if inserted == 1 { StatusCode::CREATED } else { StatusCode::OK })
+    Ok((if inserted == 1 { StatusCode::CREATED } else { StatusCode::OK }, r))
+}
+
+fn stored(db: &Db, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<StatusCode> {
+    store(db, kind, path_id, body).map(|(status, _)| status)
+}
+
+/// Stores a new request and wakes the approvers' devices.
+async fn post_request(State(app): State<App>, Json(body): Json<Body>) -> ApiResult<StatusCode> {
+    let (status, routing) = store(&app.db, Kind::Request, None, body)?;
+    if status == StatusCode::CREATED
+        && let Some(fcm) = app.fcm.clone()
+    {
+        let ttl = routing.expires_at.unwrap_or(0).saturating_sub(now_unix());
+        let devices = {
+            let db = lock(&app.db);
+            let mut stmt = db.prepare("SELECT token FROM devices").map_err(internal)?;
+            stmt.query_map([], |r| r.get(0)).map_err(internal)?.collect::<rusqlite::Result<Vec<String>>>().map_err(internal)?
+        };
+        tokio::spawn(async move {
+            if let Err(e) = fcm.notify(devices, ttl).await {
+                eprintln!("fcm: {e:#}");
+            }
+        });
+    }
+    Ok(status)
+}
+
+async fn put_device(State(db): State<Db>, Path(id): Path<String>, Json(body): Json<DeviceToken>) -> ApiResult<StatusCode> {
+    if id.len() > 128 || body.token.len() > 4096 {
+        return Err(bad("device id or token too long"));
+    }
+    lock(&db)
+        .execute(
+            "INSERT INTO devices (id, token, updated_at) VALUES (?1, ?2, ?3)
+             ON CONFLICT (id) DO UPDATE SET token = excluded.token, updated_at = excluded.updated_at",
+            params![id, body.token, now_unix()],
+        )
+        .map_err(internal)?;
+    Ok(StatusCode::NO_CONTENT)
 }
 
 fn list(db: &Db, kind: Kind, id: Option<Id>) -> ApiResult<Json<Messages>> {
@@ -216,20 +278,20 @@ async fn main() -> anyhow::Result<()> {
     conn.pragma_update_and_check(None, "journal_mode", "WAL", |_| Ok(()))?;
     conn.pragma_update(None, "synchronous", "FULL")?;
     conn.execute_batch(SCHEMA)?;
-    let db: Db = Arc::new(Mutex::new(conn));
+    let fcm = args.fcm_service_account.as_deref().map(fcm::Fcm::load).transpose()?.map(Arc::new);
+    if fcm.is_none() {
+        eprintln!("no --fcm-service-account: approvers will not get push notifications");
+    }
+    let state = App { db: Arc::new(Mutex::new(conn)), fcm };
 
     let app = Router::new()
         .route("/v1/health", get(|| async { "ok" }))
-        .route(
-            "/v1/requests",
-            post(|State(db): State<Db>, Json(b): Json<Body>| async move { store(&db, Kind::Request, None, b) })
-                .get(pending_requests),
-        )
+        .route("/v1/requests", post(post_request).get(pending_requests))
         .route("/v1/requests/{id}", get(one_request))
         .route(
             "/v1/requests/{id}/decisions",
             post(|State(db): State<Db>, Path(id): Path<String>, Json(b): Json<Body>| async move {
-                store(&db, Kind::Decision, Some(&id), b)
+                stored(&db, Kind::Decision, Some(&id), b)
             })
             .get(|State(db): State<Db>, Path(id): Path<String>| async move {
                 list(&db, Kind::Decision, Some(parse_id(&id)?))
@@ -238,7 +300,7 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/v1/requests/{id}/receipts",
             post(|State(db): State<Db>, Path(id): Path<String>, Json(b): Json<Body>| async move {
-                store(&db, Kind::Receipt, Some(&id), b)
+                stored(&db, Kind::Receipt, Some(&id), b)
             })
             .get(|State(db): State<Db>, Path(id): Path<String>| async move {
                 list(&db, Kind::Receipt, Some(parse_id(&id)?))
@@ -246,15 +308,16 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/v1/audit/events",
-            post(|State(db): State<Db>, Json(b): Json<Body>| async move { store(&db, Kind::Audit, None, b) }),
+            post(|State(db): State<Db>, Json(b): Json<Body>| async move { stored(&db, Kind::Audit, None, b) }),
         )
         .route(
             "/v1/enrollment/candidates",
-            post(|State(db): State<Db>, Json(b): Json<Body>| async move { store(&db, Kind::Candidate, None, b) })
+            post(|State(db): State<Db>, Json(b): Json<Body>| async move { stored(&db, Kind::Candidate, None, b) })
                 .get(|State(db): State<Db>| async move { list(&db, Kind::Candidate, None) }),
         )
+        .route("/v1/devices/{id}/notification", axum::routing::put(put_device))
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(db);
+        .with_state(state);
 
     let listener = tokio::net::TcpListener::bind(&args.listen).await?;
     eprintln!("relay listening on {}", args.listen);

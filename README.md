@@ -21,9 +21,10 @@ peersudo capability service.restart --name sshd
 | `broker` (`peersudo-broker`) | 承認を検証して SCM 経由でサービスを再起動する Windows サービス | Trusted |
 | `cli` (`peersudo`) | 要求を出して結果を待つ | Untrusted |
 | `transport` (`peersudo-transport`) | broker と Relay の間で署名済みメッセージを運ぶ | Untrusted |
-| `relay` (`peersudo-relay`) | メッセージを保存して中継する HTTP サーバー | Untrusted |
+| `relay` (`peersudo-relay`) | メッセージを保存して中継する HTTP サーバー。FCM で承認端末を起こす | Untrusted |
+| `apps/mobile` | 承認アプリ（Kotlin Multiplatform、Android と iOS）。要求を broker の鍵で検証し、生体認証つきの署名で承認・拒否する | Trusted |
 
-`peersudo-dev-approver` は Android アプリができるまでの試験用の承認ツール。
+`peersudo-dev-approver` は試験用の承認ツール。
 鍵はただのファイルで本人確認もないので、試験用のホストにしか登録しない。
 
 ## 使い方
@@ -76,13 +77,23 @@ callers = ["S-1-5-21-..."]   # 要求を出せるユーザーの SID
 ### 3. Relay を立てる
 
 ```powershell
-peersudo-relay --listen 127.0.0.1:8080 --db relay.sqlite
+peersudo-relay --listen 127.0.0.1:8080 --db relay.sqlite --fcm-service-account firebase-service-account.json
 tailscale serve --bg 8080          # https://<machine>.<tailnet>.ts.net で公開する
 ```
 
 Relay は認証をしないので、Tailscale の ACL や Grants で接続できる端末を絞る。
 
+`--fcm-service-account` は自分の Firebase プロジェクトのサービスアカウント鍵（Firebase コンソールの「プロジェクトの設定 → サービス アカウント → 新しい秘密鍵を生成」）。
+省くとプッシュ通知は送らず、アプリは開いている間だけ Relay を確認する。
+通知には要求の中身を入れない（「承認待ちの要求がある」ことだけを伝える）。
+
 ### 4. 承認端末を登録する
+
+Android アプリでは「設定」タブで Relay の URL を保存し、「鍵を作る」「登録候補を Relay に送る」の順に進める。
+broker は `peersudo-broker identity` の文字列を「broker を追加」に貼って固定する。
+ホスト側の `candidates` と `approver add` は下の試験用ツールの場合と同じ。
+
+試験用ツールの場合:
 
 ```powershell
 # 端末側（ここでは試験用ツール）: 鍵を作り、登録候補を Relay に出す。fingerprint を控える
@@ -127,6 +138,45 @@ peersudo-dev-approver --relay https://relay.example.ts.net approve <request id>
 
 監査ログは `peersudo-broker audit-verify` で署名とハッシュのつながりを検証できる。
 
+## 承認アプリ
+
+`apps/mobile` は Kotlin Multiplatform で、画面（Compose Multiplatform）、CBOR・COSE、要求の検証、Relay との通信を `shared` の共通コードにまとめた。
+OS ごとに書いたのは、署名鍵と生体認証（Android は `shared/src/androidMain`、iOS は `iosApp/Sources`）と、Android のプッシュ通知（`androidApp`）だけ。
+署名鍵は P-256 で、使うたびに生体認証が要り、生体情報を登録し直すと無効になる。
+リリースビルドは、ハードウェアで守られない鍵を作らない（デバッグビルドではエミュレータやシミュレータ用に作れ、設定画面に警告が出る）。
+
+共通テストは `specs/test-vectors/v1.json`（Rust が固定の鍵で作ったメッセージ）と突き合わせる。
+
+### Android
+
+パッケージ名は `dev.peersudo.approver`、最小は Android 11（API 30）で、強い生体認証（BIOMETRIC_STRONG）が要る。
+鍵は StrongBox があればそこに、なければ TEE に作る。
+
+1. Firebase コンソールでプロジェクトを作り、Android アプリ `dev.peersudo.approver` を追加する。
+2. ダウンロードした `google-services.json` を `apps/mobile/androidApp/` に置く（git には入らない）。置かなければプッシュ通知なしでビルドされる。
+3. JDK 17 以上でビルドする。
+
+```powershell
+cd apps\mobile
+.\gradlew.bat :shared:testAndroidHostTest :androidApp:assembleDebug
+adb install androidApp\build\outputs\apk\debug\androidApp-debug.apk
+```
+
+### iOS
+
+鍵は Secure Enclave に作り、Face ID / Touch ID で署名する。
+プッシュ通知はまだ無く、アプリを開いている間だけ Relay を確認する。
+Mac に Xcode、JDK 17 以上、Android SDK（Gradle の設定に要る）と [XcodeGen](https://github.com/yonaskolb/XcodeGen) を入れて、次のように開く。
+
+```sh
+cd apps/mobile/iosApp
+xcodegen
+open PeerSudo.xcodeproj
+```
+
+ビルドの前段で Gradle が `shared` を iOS 用のフレームワークにする。
+シミュレータでは Relay を `http://localhost:8080` で使える（ローカルネットワークだけ平文の HTTP を許している）。
+
 ## 開発
 
 ```powershell
@@ -136,9 +186,13 @@ cargo test --workspace
 `crates/core/tests/acceptance.rs` に、仕様の受け入れ条件（AC-001〜AC-022）のうち OS に依存しないものを置いた。
 Relay を攻撃者とみなし、改ざん・再送・別のホストや要求への転用・失効・再起動・DB 書き込みの失敗を試す。
 
+`specs/test-vectors/v1.json` は Rust が固定の鍵で作ったメッセージで、承認アプリの共通テストが同じバイト列を作れるかを確かめる。
+Rust 側のテストはファイルと出力を比べるので、プロトコルを変えたらファイルを消して作り直す。
+
 ## v0.1 でまだ無いもの
 
-- Android 承認アプリ（Keystore + BiometricPrompt）と FCM 通知
 - Docker Compose と Tailscale のデプロイ構成
 - Relay の WebSocket / SSE（今はポーリング）
-- Rust と Kotlin で署名検証の結果を突き合わせるテストベクタ
+- Android Key Attestation（broker は端末の鍵の保護を遠隔で確かめられない）
+- QR コードでの broker の固定（今は文字列を貼る）
+- iOS のプッシュ通知（APNs）

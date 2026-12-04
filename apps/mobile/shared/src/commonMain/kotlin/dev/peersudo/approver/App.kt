@@ -1,0 +1,284 @@
+@file:OptIn(ExperimentalMaterial3Api::class, ExperimentalTime::class)
+
+package dev.peersudo.approver
+
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.Card
+import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.material3.Tab
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.unit.dp
+import kotlin.time.Clock
+import kotlin.time.ExperimentalTime
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+
+private fun nowSeconds() = Clock.System.now().epochSeconds
+
+@Composable
+fun App(keys: ApproverKeys, push: Push?, deviceName: String) {
+    val settings = remember { AppSettings() }
+    val snackbar = remember { SnackbarHostState() }
+    val scope = rememberCoroutineScope()
+    val say: (String) -> Unit = { message -> scope.launch { snackbar.showSnackbar(message) } }
+    var tab by rememberSaveable { mutableIntStateOf(0) }
+    var pushEnabled by remember { mutableStateOf(false) }
+    LaunchedEffect(Unit) { pushEnabled = push?.refresh() == true }
+    MaterialTheme {
+        Scaffold(
+            snackbarHost = { SnackbarHost(snackbar) },
+            topBar = {
+                PrimaryTabRow(selectedTabIndex = tab) {
+                    listOf("要求", "履歴", "設定").forEachIndexed { i, title ->
+                        Tab(selected = tab == i, onClick = { tab = i }, text = { Text(title) })
+                    }
+                }
+            },
+        ) { padding ->
+            Column(Modifier.padding(padding).padding(16.dp)) {
+                when (tab) {
+                    0 -> RequestsScreen(keys, settings, say)
+                    1 -> HistoryScreen(settings)
+                    else -> SetupScreen(keys, push, settings, pushEnabled, deviceName, say)
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (String) -> Unit) {
+    var pending by remember { mutableStateOf(emptyList<Pending>()) }
+    var error by remember { mutableStateOf<String?>(null) }
+    var selected by remember { mutableStateOf<Pending?>(null) }
+    val scope = rememberCoroutineScope()
+    // ponytail: polls every 3 s while this screen is shown; push covers the app being closed.
+    LaunchedEffect(Unit) {
+        while (true) {
+            val relay = settings.relayUrl
+            if (relay.isEmpty()) {
+                error = "設定で Relay の URL を入れてください。"
+            } else {
+                runCatching { verifyPending(settings.pins, Relay(relay).pendingRequests()) }
+                    .onSuccess { list ->
+                        // The relay lists a request until the broker's receipt lands; do not offer it twice.
+                        val decided = settings.history.map { it.requestId }.toSet()
+                        pending = list.filterNot { it.requestId in decided }
+                        error = null
+                    }
+                    .onFailure { error = "Relay に接続できません。Tailnet に接続しているか確認してください。\n${it.message}" }
+            }
+            delay(3_000)
+        }
+    }
+    error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+    if (error == null && pending.isEmpty()) Text("承認待ちの要求はありません。")
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(pending, key = { it.requestId }) { p ->
+            Card(onClick = { selected = p }, modifier = Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text("${p.request.serviceName} を再起動", style = MaterialTheme.typography.titleMedium)
+                    Text("${p.pin.hostId}（${p.pin.deploymentId}）")
+                    Text("残り ${secondsLeft(p)} 秒")
+                }
+            }
+        }
+    }
+    selected?.let { p ->
+        AlertDialog(
+            onDismissRequest = { selected = null },
+            title = { Text("${p.request.serviceName} を再起動") },
+            text = {
+                Column {
+                    Field("ホスト", "${p.pin.hostId}（${p.pin.deploymentId}）")
+                    Field("操作", p.request.operation)
+                    Field("要求したユーザー", p.request.callerSid)
+                    Field("要求 ID", p.requestId)
+                    Field("内容の指紋", hexEncode(p.digest).take(16))
+                    Field("期限", "残り ${secondsLeft(p)} 秒")
+                }
+            },
+            confirmButton = {
+                Button(onClick = { scope.launch { decide(keys, settings, p, approve = true, say); selected = null } }) { Text("承認") }
+            },
+            dismissButton = {
+                OutlinedButton(onClick = { scope.launch { decide(keys, settings, p, approve = false, say); selected = null } }) { Text("拒否") }
+            },
+        )
+    }
+}
+
+private fun secondsLeft(p: Pending) = (p.request.expiresAt - nowSeconds()).coerceAtLeast(0)
+
+/** Approve and reject are both signed after a biometric check (spec 12.2). */
+private suspend fun decide(keys: ApproverKeys, settings: AppSettings, p: Pending, approve: Boolean, say: (String) -> Unit) {
+    val verb = if (approve) "承認" else "拒否"
+    try {
+        val unsigned = unsignedDecision(p, keys.publicKey(), approve)
+        val signature = keys.signWithBiometrics("要求を$verb", "${p.pin.hostId}: ${p.request.serviceName} を再起動", unsigned.toSign)
+        Relay(settings.relayUrl).postDecision(p.requestId, unsigned.seal(signature))
+        val entry = HistoryEntry(
+            requestId = p.requestId,
+            hostId = p.pin.hostId,
+            deploymentId = p.pin.deploymentId,
+            operation = "${p.request.operation} ${p.request.serviceName}",
+            approved = approve,
+            atMillis = Clock.System.now().toEpochMilliseconds(),
+        )
+        settings.history = listOf(entry) + settings.history
+        say("${verb}を送りました。")
+    } catch (e: Exception) {
+        say("${verb}を送れませんでした: ${e.message}")
+    }
+}
+
+@Composable
+private fun Field(name: String, value: String) {
+    Text(name, style = MaterialTheme.typography.labelMedium)
+    Text(value, fontFamily = FontFamily.Monospace, modifier = Modifier.padding(bottom = 6.dp))
+}
+
+private fun ago(atMillis: Long): String {
+    val minutes = (Clock.System.now().toEpochMilliseconds() - atMillis) / 60_000
+    return when {
+        minutes < 1 -> "たった今"
+        minutes < 60 -> "$minutes 分前"
+        minutes < 24 * 60 -> "${minutes / 60} 時間前"
+        else -> "${minutes / (24 * 60)} 日前"
+    }
+}
+
+@Composable
+private fun HistoryScreen(settings: AppSettings) {
+    val history = remember { settings.history }
+    var outcomes by remember { mutableStateOf(emptyMap<String, String>()) }
+    LaunchedEffect(Unit) {
+        outcomes = history.associate { h ->
+            h.requestId to runCatching {
+                val pin = settings.pins.firstOrNull { it.deploymentId == h.deploymentId && it.hostId == h.hostId }
+                    ?: return@runCatching "broker が登録されていません"
+                val receipt = latestReceipt(pin, Relay(settings.relayUrl).receipts(h.requestId)) ?: return@runCatching "結果待ち"
+                receipt.state + (receipt.detail?.let { ": $it" } ?: "")
+            }.getOrElse { "結果を取得できません" }
+        }
+    }
+    if (history.isEmpty()) Text("まだ承認・拒否した要求はありません。")
+    LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        items(history) { h ->
+            Card(Modifier.fillMaxWidth()) {
+                Column(Modifier.padding(12.dp)) {
+                    Text(h.operation, style = MaterialTheme.typography.titleSmall)
+                    Text("${h.hostId}・${if (h.approved) "承認" else "拒否"}・${ago(h.atMillis)}")
+                    Text("broker の記録: ${outcomes[h.requestId] ?: "確認中…"}")
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SetupScreen(
+    keys: ApproverKeys,
+    push: Push?,
+    settings: AppSettings,
+    pushEnabled: Boolean,
+    deviceName: String,
+    say: (String) -> Unit,
+) {
+    var relay by remember { mutableStateOf(settings.relayUrl) }
+    var hasKey by remember { mutableStateOf(keys.exists()) }
+    var label by remember { mutableStateOf(deviceName) }
+    var pins by remember { mutableStateOf(settings.pins) }
+    var token by remember { mutableStateOf("") }
+    val scope = rememberCoroutineScope()
+    Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Relay", style = MaterialTheme.typography.titleMedium)
+        OutlinedTextField(relay, { relay = it }, label = { Text("https://relay.example.ts.net") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+        Button(onClick = { settings.relayUrl = relay; push?.refresh(); say("保存しました。") }) { Text("保存") }
+        Text("プッシュ通知: ${if (pushEnabled) "有効" else "無効（開いている間だけ確認します）"}")
+        HorizontalDivider()
+
+        Text("承認用の鍵", style = MaterialTheme.typography.titleMedium)
+        if (!hasKey) {
+            Button(onClick = {
+                runCatching { keys.generate() }.onFailure { say("鍵を作れませんでした: ${it.message}") }
+                hasKey = keys.exists()
+                if (hasKey) push?.refresh()
+            }) { Text("鍵を作る") }
+        } else {
+            val fingerprint = remember(hasKey) { hexEncode(Protocol.keyId(keys.publicKey())) }
+            val level = remember(hasKey) { keys.securityLevel() }
+            Field("fingerprint（ホストでの登録時に照らす）", fingerprint.chunked(4).joinToString(" "))
+            Field("鍵の保管場所", level)
+            if (level == "software") Text("ハードウェアで守られていない鍵です。試験以外には使わないでください。", color = MaterialTheme.colorScheme.error)
+            OutlinedTextField(label, { label = it }, label = { Text("端末名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
+            Button(onClick = { scope.launch { enroll(keys, settings, label, say) } }) { Text("登録候補を Relay に送る") }
+            TextButton(onClick = { keys.delete(); hasKey = false }) { Text("鍵を削除する（登録し直しが必要）") }
+        }
+        HorizontalDivider()
+
+        Text("信頼する broker", style = MaterialTheme.typography.titleMedium)
+        pins.forEach { pin ->
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f)) {
+                    Text("${pin.hostId}（${pin.deploymentId}）")
+                    Text(hexEncode(pin.keyId).take(16) + "…", fontFamily = FontFamily.Monospace)
+                }
+                TextButton(onClick = { settings.pins = pins - pin; pins = settings.pins }) { Text("外す") }
+            }
+        }
+        OutlinedTextField(token, { token = it }, label = { Text("peersudo-broker identity が出した文字列") }, modifier = Modifier.fillMaxWidth())
+        Button(onClick = {
+            runCatching { Pin.fromToken(token) }
+                .onSuccess { pin ->
+                    settings.pins = pins.filterNot { it.keyId.contentEquals(pin.keyId) } + pin
+                    pins = settings.pins
+                    token = ""
+                    say("追加しました。broker の fingerprint: ${hexEncode(pin.keyId).take(16)}…")
+                }
+                .onFailure { say("読み取れませんでした: ${it.message}") }
+        }) { Text("broker を追加") }
+    }
+}
+
+private suspend fun enroll(keys: ApproverKeys, settings: AppSettings, label: String, say: (String) -> Unit) {
+    try {
+        val unsigned = unsignedCandidate(keys.publicKey(), label)
+        val signature = keys.signWithBiometrics("この端末を登録", "鍵を持っていることを示す署名", unsigned.toSign)
+        Relay(settings.relayUrl).postCandidate(unsigned.seal(signature))
+        say("送りました。ホストで fingerprint を照らして登録してください。")
+    } catch (e: Exception) {
+        say("送れませんでした: ${e.message}")
+    }
+}
