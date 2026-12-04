@@ -1474,6 +1474,7 @@ dependencies = [
 name = "peersudo-core"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "base64 0.22.1",
  "hex",
  "peersudo-protocol",
@@ -1482,6 +1483,7 @@ dependencies = [
  "serde_json",
  "tempfile",
  "toml",
+ "windows-service",
 ]
 
 [[package]]

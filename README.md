@@ -122,7 +122,7 @@ docker compose up -d --build
 - Relay はコンテナの中で uid 65532 として動く。Linux のホストでは `secrets/firebase-service-account.json` をこの uid が読めるようにする（例: `sudo chown 65532 secrets/firebase-service-account.json`）。
 - プッシュ通知を使わないときは、`compose.yaml` の `--fcm-service-account` の2語と `secrets` を消す。
 - `.env` と `secrets/` は git に入らない。イメージのビルドに渡すのも `Cargo.*` と `crates/` だけ（`.dockerignore`）。
-- Relay の URL が変わるので、`peersudo-transport` の `--relay` とアプリの設定（`identity --qr --relay` で入れられる）を新しい URL にする。
+- Relay の URL が変わるので、`PeerSudoTransport` サービスのコマンドラインの `--relay` と、アプリの設定（`identity --qr --relay` で入れられる）を新しい URL にする。
 
 ### 4. 承認端末を登録する
 
@@ -160,10 +160,19 @@ peersudo-dev-approver --relay https://relay.example.ts.net pin <identity が出�
 
 ### 5. 動かす
 
-```powershell
-Start-Service PeerSudoBroker
-peersudo-transport --relay https://relay.example.ts.net run     # 一般ユーザーで常駐させる
+transport も、専用の仮想アカウントで動くサービスにする。
 
+```powershell
+New-Service -Name PeerSudoTransport -StartupType Automatic -BinaryPathName '"C:\Program Files\PeerSudo\peersudo-transport.exe" --relay https://relay.example.ts.net service'
+sc.exe config PeerSudoTransport obj= "NT SERVICE\PeerSudoTransport"
+sc.exe showsid PeerSudoTransport           # 出た SERVICE SID を peersudo.toml の transport_sid に書く
+Start-Service PeerSudoBroker, PeerSudoTransport
+```
+
+broker の transport のパイプにつなげるのは、`transport_sid` のアカウントと管理者だけになる。
+サービスの transport はエラーをどこにも書き出さない。様子を見たいときは、サービスを止めて、管理者のシェルで `peersudo-transport --relay <URL> run` を動かす。
+
+```powershell
 peersudo capability service.restart --name sshd                  # 一般ユーザーのシェルから
 peersudo-dev-approver --relay https://relay.example.ts.net list
 peersudo-dev-approver --relay https://relay.example.ts.net approve <request id>

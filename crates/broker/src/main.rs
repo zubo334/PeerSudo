@@ -8,7 +8,6 @@ mod exec;
 mod pipe;
 mod plan;
 mod scm;
-mod winservice;
 mod worker;
 
 use std::os::windows::io::OwnedHandle;
@@ -22,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Parser, Subcommand};
 use peersudo_core::ipc::{self, ClientRequest, OutboxEntry, Reply, TransportRequest};
-use peersudo_core::{Broker, Config, Error, Limits, Service, Store};
+use peersudo_core::{Broker, Config, Error, Limits, Service, Store, winservice};
 use peersudo_protocol::{self as proto, Operation, PrivateKey, ProcessRun, Script};
 
 use crate::exec::Exec;

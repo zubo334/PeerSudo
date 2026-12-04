@@ -11,6 +11,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Parser, Subcommand};
 use peersudo_core::ipc::{self, Reply, TransportRequest};
+use peersudo_core::winservice;
 use peersudo_protocol::{self as proto, EnrollmentCandidate};
 use reqwest::blocking::Client;
 use serde::Deserialize;
@@ -32,9 +33,14 @@ enum Command {
         #[arg(long, default_value_t = 2)]
         interval_secs: u64,
     },
+    /// Entry point for the Service Control Manager (PeerSudoTransport).
+    #[command(hide = true)]
+    Service,
     /// Lists enrollment candidates on the relay with their key fingerprints.
     Candidates,
 }
+
+const SERVICE_NAME: &str = "PeerSudoTransport";
 
 #[derive(Deserialize)]
 struct Messages {
@@ -79,15 +85,12 @@ fn main() -> Result<()> {
         base: args.relay.trim_end_matches('/').to_string(),
     };
     match args.command {
-        Command::Run { interval_secs } => {
-            let mut delivered = HashSet::new();
-            loop {
-                if let Err(e) = cycle(&relay, &mut delivered) {
-                    eprintln!("transport: {e:#}");
-                }
-                std::thread::sleep(Duration::from_secs(interval_secs));
-            }
-        }
+        Command::Run { interval_secs } => forward_forever(&relay, Duration::from_secs(interval_secs)),
+        // ponytail: as a service, the per-cycle errors go nowhere; run `run` in a console to see them.
+        Command::Service => winservice::run(SERVICE_NAME, std::env::temp_dir().join("peersudo-transport-error.log"), || {
+            std::thread::spawn(move || forward_forever(&relay, Duration::from_secs(2)));
+            Ok(())
+        }),
         Command::Candidates => {
             let candidates: Messages = relay.get("/v1/enrollment/candidates")?;
             for message in candidates.messages {
@@ -99,6 +102,16 @@ fn main() -> Result<()> {
             }
             Ok(())
         }
+    }
+}
+
+fn forward_forever(relay: &Relay, interval: Duration) -> ! {
+    let mut delivered = HashSet::new();
+    loop {
+        if let Err(e) = cycle(relay, &mut delivered) {
+            eprintln!("transport: {e:#}");
+        }
+        std::thread::sleep(interval);
     }
 }
 

@@ -5,6 +5,8 @@ mod broker;
 mod config;
 pub mod ipc;
 mod service;
+#[cfg(windows)]
+pub mod winservice;
 
 pub use broker::{Approver, Broker, Dispatch, Error, OutboxItem, Result, Store, Submitted};
 pub use config::{Config, Limits, Policy, Rule};
