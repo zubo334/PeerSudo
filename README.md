@@ -55,6 +55,17 @@ sc.exe config PeerSudoBroker obj= "NT SERVICE\PeerSudoBroker"
 ACL にサービス名を使うので、先にサービスを登録しておく。
 broker は仮想アカウント `NT SERVICE\PeerSudoBroker` で動き、SYSTEM の権限は持たない。
 
+新しい版に入れ替えるときは、サービスを止め、プロセスが終わるのを待ってから写す。サービスが停止を報告してから、プロセスが実際に終わるまでには少し間があり、すぐに写すと「使用中」で失敗する。
+
+```powershell
+Stop-Service PeerSudoBroker, PeerSudoWorker
+Wait-Process -Name peersudo-broker -Timeout 30 -ErrorAction SilentlyContinue
+Copy-Item target\release\peersudo-broker.exe, target\release\peersudo.exe "C:\Program Files\PeerSudo\"
+Start-Service PeerSudoWorker, PeerSudoBroker
+```
+
+この入れ替えは PeerSudo を通さず、管理者のシェルで行う。PeerSudo の要求として実行すると、broker と worker を止めた時点で、入れ替えをしているスクリプトも一緒に止まる。
+
 ### 2. 再起動を許すサービスを決める
 
 broker のアカウントに、対象サービスの開始・停止・状態確認の権利だけを与える。

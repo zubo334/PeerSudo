@@ -343,26 +343,24 @@ fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
     let watched = (|| -> Result<()> {
         let expires_in_secs = svc.limits().approval_ttl.as_secs();
         pipe.send(&Reply::Created { request_id: hex::encode(id), expires_in_secs })?;
-        let mut last = None;
+        let (mut last, mut held) = (None, None);
         loop {
             let (state, detail) = svc.status(&id, &caller.user_sid)?;
-            // A run emits all of its output before its state turns terminal.
-            for reply in output.iter().flat_map(Receiver::try_iter) {
+            let change = (last != Some(state)).then(|| Reply::State { state: state.as_str().into(), detail });
+            last = Some(state);
+            // On the wire: states up to `executing`, then the run's output, then the terminal
+            // state. A run emits all of its output before its state turns terminal.
+            let (before, after) = if state.is_terminal() { (None, change) } else { (change, None) };
+            let drained = held.take().into_iter().chain(output.iter().flat_map(Receiver::try_iter));
+            for reply in before.into_iter().chain(drained).chain(after) {
                 pipe.send(&reply)?;
-            }
-            if last != Some(state) {
-                pipe.send(&Reply::State { state: state.as_str().into(), detail })?;
-                last = Some(state);
             }
             if state.is_terminal() {
                 return Ok(());
             }
+            // Output that arrives here waits for the next status check, so it never precedes its state.
             match &output {
-                Some(rx) => {
-                    if let Ok(reply) = rx.recv_timeout(POLL) {
-                        pipe.send(&reply)?;
-                    }
-                }
+                Some(rx) => held = rx.recv_timeout(POLL).ok(),
                 None => std::thread::sleep(POLL),
             }
             if !pipe.is_connected() {
