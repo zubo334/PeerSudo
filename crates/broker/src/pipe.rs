@@ -34,13 +34,13 @@ const SE_GROUP_LOGON_ID: u32 = 0xC000_0000;
 /// so no client can stand up a fake instance of a broker pipe.
 pub const CLIENT_ACCESS: &str = "0x12008b";
 
-struct SecurityDescriptor(*mut c_void);
+pub(crate) struct SecurityDescriptor(pub(crate) *mut c_void);
 
-// The descriptor is immutable after creation and only read by CreateNamedPipeW.
+// The descriptor is immutable after creation and only read by the APIs it is passed to.
 unsafe impl Send for SecurityDescriptor {}
 
 impl SecurityDescriptor {
-    fn from_sddl(sddl: &str) -> io::Result<Self> {
+    pub(crate) fn from_sddl(sddl: &str) -> io::Result<Self> {
         let wide: Vec<u16> = sddl.encode_utf16().chain([0]).collect();
         let mut sd = null_mut();
         let ok = unsafe {

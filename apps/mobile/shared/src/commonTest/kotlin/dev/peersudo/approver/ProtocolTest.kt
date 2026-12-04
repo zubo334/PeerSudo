@@ -36,11 +36,15 @@ class ProtocolTest {
     fun rustRunRequestShowsTheWholePlanAndDecidesByteForByte() {
         val p = verifyPending(listOf(pin), listOf("02".repeat(16) to bytes("run_request"))).single()
         val run = p.request.operation as Operation.ProcessRun
-        assertEquals("""C:\Windows\System32\whoami.exe""", run.executable)
+        val script = """C:\Windows\SystemTemp\PeerSudo\02020202020202020202020202020202\script.ps1"""
+        assertEquals("""C:\Program Files\PowerShell\7\pwsh.exe""", run.executable)
         assertContentEquals(ByteArray(32) { 0xab.toByte() }, run.executableDigest)
-        assertEquals(""""C:\Windows\System32\whoami.exe" /groups "two words"""", run.commandLine)
+        assertEquals(""""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -File $script "two words"""", run.commandLine)
         assertEquals("""C:\Users\me""", run.workingDirectory)
         assertEquals(false, run.listed)
+        assertEquals("y\n", run.stdin)
+        assertEquals(script, run.scriptPath)
+        assertEquals("Restart-Service sshd\r\n# 再起動\r\n", run.scriptText)
         assertEquals("requester_elevated", p.request.executionIdentity)
         assertContentEquals(bytes("run_request_digest"), p.digest)
         val rust = Protocol.parse(bytes("run_decision_approve"))

@@ -5,6 +5,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use peersudo_core::ipc::{self, Reply};
@@ -18,8 +19,8 @@ use crate::worker::{WORKER_PIPE, WorkerReply, WorkerRequest};
 pub struct Exec {
     /// Caller tokens of pending runs, handed to the worker once approved.
     tokens: Mutex<HashMap<Id, OwnedHandle>>,
-    /// Output of finished runs, until the waiting CLI collects it.
-    outputs: Mutex<HashMap<Id, Reply>>,
+    /// Where a run's output goes: the session of the CLI that asked for it.
+    sinks: Mutex<HashMap<Id, Sender<Reply>>>,
 }
 
 fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
@@ -37,10 +38,23 @@ impl Exec {
         lock(&self.tokens).insert(id, token);
     }
 
-    /// Drops whatever is kept for a finished request and returns its run output, if any.
-    pub fn finish(&self, id: &Id) -> Option<Reply> {
+    /// Output and the exit code of the run, as they come.
+    pub fn attach(&self, id: Id) -> Receiver<Reply> {
+        let (tx, rx) = mpsc::channel();
+        lock(&self.sinks).insert(id, tx);
+        rx
+    }
+
+    /// Drops whatever is kept for a finished request.
+    pub fn finish(&self, id: &Id) {
         lock(&self.tokens).remove(id);
-        lock(&self.outputs).remove(id)
+        lock(&self.sinks).remove(id);
+    }
+
+    fn emit(&self, id: &Id, reply: Reply) {
+        if let Some(sink) = lock(&self.sinks).get(id) {
+            let _ = sink.send(reply);
+        }
     }
 
     /// Asks the worker to resolve and hash an executable: the broker's own
@@ -66,6 +80,9 @@ impl Exec {
             digest: hex::encode(run.executable_digest),
             command_line: run.command_line.clone(),
             cwd: run.working_directory.clone(),
+            stdin: run.stdin.clone(),
+            script_path: run.script.as_ref().map(|s| s.path.clone()),
+            script_text: run.script.as_ref().map(|s| s.text.clone()),
         };
         match worker.call(&prepare)? {
             WorkerReply::Ready => {}
@@ -78,13 +95,19 @@ impl Exec {
                 state: State::ExecutionUnknown,
                 detail: format!("lost contact with the execution worker: {e}"),
             };
-            match worker.call(&WorkerRequest::Go { timeout_secs: timeout.as_secs() }) {
-                Ok(WorkerReply::Done { state, detail, exit_code, stdout, stderr, truncated }) => {
-                    lock(&self.outputs).insert(id, Reply::Output { exit_code, stdout, stderr, truncated });
-                    Outcome { state: State::parse(&state).unwrap_or(State::ExecutionUnknown), detail }
+            if let Err(e) = worker.send(&WorkerRequest::Go { timeout_secs: timeout.as_secs() }) {
+                return lost(e);
+            }
+            loop {
+                match worker.recv() {
+                    Ok(WorkerReply::Output { stream, data }) => self.emit(&id, Reply::Output { stream, data }),
+                    Ok(WorkerReply::Done { state, detail, exit_code }) => {
+                        self.emit(&id, Reply::Exited { exit_code });
+                        return Outcome { state: State::parse(&state).unwrap_or(State::ExecutionUnknown), detail };
+                    }
+                    Ok(other) => return lost(format!("unexpected reply {other:?}")),
+                    Err(e) => return lost(e),
                 }
-                Ok(other) => lost(format!("unexpected reply {other:?}")),
-                Err(e) => lost(e),
             }
         }))
     }
@@ -109,7 +132,15 @@ impl Worker {
     }
 
     fn call(&mut self, request: &WorkerRequest) -> Result<WorkerReply, String> {
-        ipc::send(self.0.get_mut(), request).map_err(|e| format!("worker: {e}"))?;
+        self.send(request)?;
+        self.recv()
+    }
+
+    fn send(&mut self, request: &WorkerRequest) -> Result<(), String> {
+        ipc::send(self.0.get_mut(), request).map_err(|e| format!("worker: {e}"))
+    }
+
+    fn recv(&mut self) -> Result<WorkerReply, String> {
         ipc::recv(&mut self.0).map_err(|e| format!("worker: {e}"))?.ok_or_else(|| "the worker closed the connection".into())
     }
 }

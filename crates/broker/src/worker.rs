@@ -5,27 +5,32 @@
 
 use std::ffi::c_void;
 use std::fs::{File, OpenOptions};
-use std::io::{self, Read, Seek, SeekFrom};
+use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::windows::fs::OpenOptionsExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
+use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Mutex, PoisonError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
+use peersudo_core::ipc::Stream;
 use peersudo_protocol::State;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use windows_sys::Win32::Foundation::{
     DUPLICATE_SAME_ACCESS, DuplicateHandle, HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Globalization::{CP_OEMCP, WC_NO_BEST_FIT_CHARS, WideCharToMultiByte};
 use windows_sys::Win32::Security::{
-    LookupAccountNameW, SID_NAME_USE, TOKEN_LINKED_TOKEN, TokenElevationType, TokenLinkedToken, TokenPrimary, TokenType,
+    LookupAccountNameW, SECURITY_ATTRIBUTES, SID_NAME_USE, TOKEN_LINKED_TOKEN, TokenElevationType, TokenLinkedToken,
+    TokenPrimary, TokenType,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
-    FILE_SHARE_WRITE, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
+    CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_NAME_NORMALIZED, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
+    FILE_SHARE_READ, FILE_SHARE_WRITE, GetFinalPathNameByHandleW, VOLUME_NAME_DOS,
 };
 use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
 use windows_sys::Win32::System::JobObjects::{
@@ -40,9 +45,11 @@ use windows_sys::Win32::System::Threading::{
 };
 
 use crate::pipe::{self, CLIENT_ACCESS, Pipe};
+use crate::plan::{self, Interpreter};
 
 pub const WORKER_PIPE: &str = r"\\.\pipe\peersudo\worker";
-const OUTPUT_CAP: usize = 1 << 20;
+/// SYSTEM may write a script's folder; the requester's elevated token only reads it.
+const SCRIPT_DIR_SDDL: &str = "D:P(A;OICI;FA;;;SY)(A;OICI;GRGX;;;BA)";
 
 /// One run at a time: the child inherits handles, and only this run's may be inheritable.
 static RUN: Mutex<()> = Mutex::new(());
@@ -52,9 +59,18 @@ static RUN: Mutex<()> = Mutex::new(());
 pub enum WorkerRequest {
     /// Resolves and hashes an executable for a new request; the broker cannot read every file.
     Inspect { program: String, cwd: String },
-    /// Checks an approved plan without side effects.
-    Prepare { token: u64, executable: String, digest: String, command_line: String, cwd: String },
-    /// Runs what Prepare checked on this connection.
+    /// Checks an approved plan and writes its script, if any.
+    Prepare {
+        token: u64,
+        executable: String,
+        digest: String,
+        command_line: String,
+        cwd: String,
+        stdin: Option<String>,
+        script_path: Option<String>,
+        script_text: Option<String>,
+    },
+    /// Runs what Prepare checked on this connection; replies `Output` as it comes, then `Done`.
     Go { timeout_secs: u64 },
 }
 
@@ -64,7 +80,8 @@ pub enum WorkerReply {
     Inspected { executable: String, digest: String, cwd: String },
     Ready,
     Refused { reason: String },
-    Done { state: String, detail: String, exit_code: Option<u32>, stdout: String, stderr: String, truncated: bool },
+    Output { stream: Stream, data: String },
+    Done { state: String, detail: String, exit_code: Option<u32> },
 }
 
 pub fn serve() -> io::Result<()> {
@@ -72,7 +89,10 @@ pub fn serve() -> io::Result<()> {
         .map(|sid| format!("(A;;{CLIENT_ACCESS};;;{sid})"))
         .unwrap_or_default();
     let sddl = format!("D:P(A;;GA;;;SY)(A;;GA;;;OW)(A;;{CLIENT_ACCESS};;;BA){broker}");
-    pipe::bind(WORKER_PIPE, &sddl)?.serve(session);
+    let listener = pipe::bind(WORKER_PIPE, &sddl)?;
+    // Copies left behind by a crash; every run makes a new folder.
+    let _ = std::fs::remove_dir_all(plan::script_root());
+    listener.serve(session);
     Ok(())
 }
 
@@ -89,8 +109,17 @@ fn session(mut pipe: Pipe) {
         };
         let reply = match request {
             WorkerRequest::Inspect { program, cwd } => inspect(&program, &cwd),
-            WorkerRequest::Prepare { token, executable, digest, command_line, cwd } => {
-                match prepare(&pipe, token, executable, &digest, command_line, cwd) {
+            WorkerRequest::Prepare { token, executable, digest, command_line, cwd, stdin, script_path, script_text } => {
+                let plan = Plan { executable, command_line, cwd, stdin };
+                let script = match (script_path, script_text) {
+                    (Some(path), Some(text)) => Some((path, text)),
+                    (None, None) => None,
+                    _ => {
+                        let _ = pipe.send(&WorkerReply::Refused { reason: "a script needs a path and a text".into() });
+                        return;
+                    }
+                };
+                match prepare(&pipe, token, &digest, plan, script) {
                     Ok(p) => {
                         prepared = Some(p);
                         WorkerReply::Ready
@@ -99,7 +128,7 @@ fn session(mut pipe: Pipe) {
                 }
             }
             WorkerRequest::Go { timeout_secs } => match prepared.take() {
-                Some(p) => p.run(Duration::from_secs(timeout_secs)),
+                Some(p) => p.run(&mut pipe, Duration::from_secs(timeout_secs)),
                 None => WorkerReply::Refused { reason: "nothing was prepared on this connection".into() },
             },
         };
@@ -125,59 +154,151 @@ fn inspect(program: &str, cwd: &str) -> WorkerReply {
     inspected.unwrap_or_else(|reason| WorkerReply::Refused { reason })
 }
 
+/// What the approver signed, as the worker runs it.
+struct Plan {
+    executable: String,
+    command_line: String,
+    cwd: String,
+    stdin: Option<String>,
+}
+
 struct Prepared {
     token: OwnedHandle,
     environment: Environment,
     /// Held open without write or delete sharing until the program has exited.
     _executable_file: File,
-    executable: String,
-    command_line: String,
-    cwd: String,
+    _script: Option<ScriptCopy>,
+    plan: Plan,
 }
 
-fn prepare(
-    pipe: &Pipe,
-    token: u64,
-    executable: String,
-    digest: &str,
-    command_line: String,
-    cwd: String,
-) -> Result<Prepared, String> {
+fn prepare(pipe: &Pipe, token: u64, digest: &str, plan: Plan, script: Option<(String, String)>) -> Result<Prepared, String> {
     let caller = token_from_client(pipe, token)?;
     let token = linked_elevated_token(&caller)?;
-    let file = open_executable(&executable)?;
-    if !final_path(&file).is_ok_and(|p| p.eq_ignore_ascii_case(&executable)) {
+    let file = open_executable(&plan.executable)?;
+    if !final_path(&file).is_ok_and(|p| p.eq_ignore_ascii_case(&plan.executable)) {
         return Err("the executable's path no longer resolves to the approved file".into());
     }
     if hex::encode(hash(&file)?) != digest {
         return Err("the executable changed since it was approved".into());
     }
-    if !open_directory(&cwd).and_then(|d| final_path(&d).map_err(|e| e.to_string())).is_ok_and(|p| p.eq_ignore_ascii_case(&cwd)) {
+    let cwd = open_directory(&plan.cwd).and_then(|d| final_path(&d).map_err(|e| e.to_string()));
+    if !cwd.is_ok_and(|p| p.eq_ignore_ascii_case(&plan.cwd)) {
         return Err("the working directory no longer resolves to the approved one".into());
     }
+    let script = match script {
+        Some((path, text)) => Some(ScriptCopy::write(&path, &text, Interpreter::of(&plan.executable))?),
+        None => None,
+    };
     let mut block = null_mut();
     if unsafe { CreateEnvironmentBlock(&mut block, token.as_raw_handle(), 0) } == 0 {
         return Err(format!("CreateEnvironmentBlock: {}", io::Error::last_os_error()));
     }
-    Ok(Prepared { token, environment: Environment(block), _executable_file: file, executable, command_line, cwd })
+    Ok(Prepared { token, environment: Environment(block), _executable_file: file, _script: script, plan })
+}
+
+/// A script's copy in a folder made for this run, held open without write or
+/// delete sharing until the run is over, then removed with its folder.
+struct ScriptCopy {
+    file: Option<File>,
+    dir: PathBuf,
+}
+
+impl ScriptCopy {
+    fn write(path: &str, text: &str, interpreter: Interpreter) -> Result<ScriptCopy, String> {
+        let same = |a: &Path, b: &Path| a.as_os_str().eq_ignore_ascii_case(b.as_os_str());
+        let path = Path::new(path);
+        let fresh = |d: &Path| d.file_name().is_some_and(|n| n.len() == 32 && n.to_str().is_some_and(|s| s.bytes().all(|b| b.is_ascii_hexdigit())));
+        let dir = path
+            .parent()
+            .filter(|d| fresh(d) && d.parent().is_some_and(|root| same(root, &plan::script_root())))
+            .ok_or("the script is not in the worker's folder")?;
+        let bytes = script_bytes(text, interpreter)?;
+        std::fs::create_dir_all(plan::script_root()).map_err(|e| format!("script folder: {e}"))?;
+        create_private_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+        let mut copy = ScriptCopy { file: None, dir: dir.to_path_buf() };
+        let written = OpenOptions::new().write(true).create_new(true).open(path).and_then(|mut f| f.write_all(&bytes));
+        written.map_err(|e| format!("{}: {e}", path.display()))?;
+        let file = open_executable(&path.display().to_string())?;
+        let mut back = Vec::new();
+        (&file).read_to_end(&mut back).map_err(|e| e.to_string())?;
+        if back != bytes || !final_path(&file).is_ok_and(|p| same(Path::new(&p), path)) {
+            return Err("the script's copy is not what was written".into());
+        }
+        copy.file = Some(file);
+        Ok(copy)
+    }
+}
+
+impl Drop for ScriptCopy {
+    fn drop(&mut self) {
+        self.file.take();
+        let _ = std::fs::remove_dir_all(&self.dir);
+    }
+}
+
+/// Fails if the folder exists: then someone else made it, with their own permissions.
+fn create_private_dir(dir: &Path) -> io::Result<()> {
+    let sd = pipe::SecurityDescriptor::from_sddl(SCRIPT_DIR_SDDL)?;
+    let attrs = SECURITY_ATTRIBUTES {
+        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+        lpSecurityDescriptor: sd.0,
+        bInheritHandle: 0,
+    };
+    if unsafe { CreateDirectoryW(wide(&dir.display().to_string()).as_ptr(), &attrs) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// The bytes the interpreter will read as the text the approver saw.
+fn script_bytes(text: &str, interpreter: Interpreter) -> Result<Vec<u8>, String> {
+    Ok(match interpreter {
+        Interpreter::PowerShell => [&b"\xEF\xBB\xBF"[..], text.as_bytes()].concat(),
+        Interpreter::Cmd if !text.is_ascii() => oem_bytes(text)?,
+        Interpreter::Cmd | Interpreter::Other => text.as_bytes().to_vec(),
+    })
+}
+
+/// cmd.exe reads batch files in the OEM code page; a character it cannot hold
+/// exactly would be read as something else, so that refuses the run.
+fn oem_bytes(text: &str) -> Result<Vec<u8>, String> {
+    let wide: Vec<u16> = text.encode_utf16().collect();
+    let len = i32::try_from(wide.len()).map_err(|_| "script too long")?;
+    let convert = |out: *mut u8, size: i32, lossy: &mut i32| unsafe {
+        WideCharToMultiByte(CP_OEMCP, WC_NO_BEST_FIT_CHARS, wide.as_ptr(), len, out, size, null(), lossy)
+    };
+    let mut lossy = 0;
+    let size = convert(null_mut(), 0, &mut lossy);
+    let mut out = vec![0u8; size.max(0) as usize];
+    if size == 0 || convert(out.as_mut_ptr(), size, &mut lossy) != size || lossy != 0 {
+        return Err("the script has characters that cmd.exe's code page cannot hold; it would run something else".into());
+    }
+    Ok(out)
 }
 
 impl Prepared {
-    fn run(self, timeout: Duration) -> WorkerReply {
+    fn run(self, pipe: &mut Pipe, timeout: Duration) -> WorkerReply {
         let _one_at_a_time = RUN.lock().unwrap_or_else(PoisonError::into_inner);
         let not_executed = |detail: String| WorkerReply::Done {
             state: State::NotExecuted.as_str().into(),
             detail,
             exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            truncated: false,
         };
-        let pipes = inheritable_pipe().and_then(|out| Ok((out, inheritable_pipe()?)));
-        let stdin = File::open("NUL").and_then(|f| make_inheritable(f.as_raw_handle()).map(|()| f));
-        let (((out_read, out_write), (err_read, err_write)), stdin) = match (pipes, stdin) {
-            (Ok(p), Ok(s)) => (p, s),
-            (Err(e), _) | (_, Err(e)) => return not_executed(format!("standard handles: {e}")),
+        let handles = (|| -> io::Result<_> {
+            let (out_read, out_write) = pipe_pair()?;
+            let (err_read, err_write) = pipe_pair()?;
+            let (stdin, stdin_write) = match self.plan.stdin {
+                Some(_) => pipe_pair().map(|(read, write)| (read, Some(write)))?,
+                None => (File::open("NUL")?.into(), None),
+            };
+            for child_end in [&out_write, &err_write, &stdin] {
+                make_inheritable(child_end.as_raw_handle())?;
+            }
+            Ok(((out_read, out_write), (err_read, err_write), (stdin, stdin_write)))
+        })();
+        let ((out_read, out_write), (err_read, err_write), (stdin, stdin_write)) = match handles {
+            Ok(h) => h,
+            Err(e) => return not_executed(format!("standard handles: {e}")),
         };
         let mut si: STARTUPINFOW = unsafe { std::mem::zeroed() };
         si.cb = size_of::<STARTUPINFOW>() as u32;
@@ -187,7 +308,8 @@ impl Prepared {
         si.hStdError = err_write.as_raw_handle();
         let mut desktop = wide(r"winsta0\default");
         si.lpDesktop = desktop.as_mut_ptr();
-        let (application, mut command_line, cwd) = (wide(&self.executable), wide(&self.command_line), wide(&self.cwd));
+        let plan = &self.plan;
+        let (application, mut command_line, cwd) = (wide(&plan.executable), wide(&plan.command_line), wide(&plan.cwd));
         let mut pi: PROCESS_INFORMATION = unsafe { std::mem::zeroed() };
         let created = unsafe {
             CreateProcessAsUserW(
@@ -213,9 +335,9 @@ impl Prepared {
 
         // Still suspended: nothing has run. Check what was loaded, then contain it.
         let image = image_path(&process);
-        if !image.as_ref().is_ok_and(|p| p.eq_ignore_ascii_case(&self.executable)) {
+        if !image.as_ref().is_ok_and(|p| p.eq_ignore_ascii_case(&plan.executable)) {
             unsafe { TerminateProcess(process.as_raw_handle(), 1) };
-            return not_executed(format!("loaded image {image:?} is not the approved {}", self.executable));
+            return not_executed(format!("loaded image {image:?} is not the approved {}", plan.executable));
         }
         let job = match kill_on_close_job(&process) {
             Ok(job) => job,
@@ -224,16 +346,51 @@ impl Prepared {
                 return not_executed(format!("job object: {e}"));
             }
         };
-        let readers = [out_read, err_read].map(|r| std::thread::spawn(move || read_capped(File::from(r))));
+        let (tx, output) = mpsc::channel();
+        for (stream, read) in [(Stream::Stdout, out_read), (Stream::Stderr, err_read)] {
+            let tx = tx.clone();
+            std::thread::spawn(move || forward(File::from(read), stream, &tx));
+        }
+        drop(tx);
         unsafe { ResumeThread(thread.as_raw_handle()) };
+        if let (Some(write), Some(text)) = (stdin_write, plan.stdin.clone()) {
+            // Fails once the program exits without reading it all; that is its business.
+            std::thread::spawn(move || File::from(write).write_all(text.as_bytes()));
+        }
 
-        let millis = u32::try_from(timeout.as_millis()).unwrap_or(u32::MAX - 1);
-        let timed_out = unsafe { WaitForSingleObject(process.as_raw_handle(), millis) } == WAIT_TIMEOUT;
+        // A broker that went away stops getting output; the run itself goes on.
+        let mut send = |stream, data: Vec<u8>, forwarding: &mut bool| {
+            *forwarding = *forwarding && pipe.send(&WorkerReply::Output { stream, data: B64.encode(data) }).is_ok();
+        };
+        let mut forwarding = true;
+        let deadline = Instant::now() + timeout;
+        let exited = |wait: Duration| {
+            let millis = u32::try_from(wait.as_millis()).unwrap_or(u32::MAX - 1);
+            let waited = unsafe { WaitForSingleObject(process.as_raw_handle(), millis) };
+            waited != WAIT_TIMEOUT
+        };
+        loop {
+            match output.recv_timeout(Duration::from_millis(200)) {
+                Ok((stream, data)) => send(stream, data, &mut forwarding),
+                Err(RecvTimeoutError::Disconnected) => break,
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+            if exited(Duration::ZERO) {
+                // Pipe Mode keeps no background children; ending them also closes the output pipes.
+                unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
+            }
+            if Instant::now() >= deadline {
+                break;
+            }
+        }
+        // The pipes can close before the program ends: it may close them itself.
+        let timed_out = !exited(deadline.saturating_duration_since(Instant::now()));
         let mut code = 0;
         unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) };
-        // Pipe Mode keeps no background children; ending them also closes the output pipes.
         unsafe { TerminateJobObject(job.as_raw_handle(), 1) };
-        let [(stdout, out_cut), (stderr, err_cut)] = readers.map(|r| r.join().unwrap_or_default());
+        for (stream, data) in output {
+            send(stream, data, &mut forwarding);
+        }
         let (state, detail, exit_code) = if timed_out {
             (State::ExecutionUnknown, format!("still running after {}s; terminated", timeout.as_secs()), None)
         } else if code == 0 {
@@ -241,14 +398,7 @@ impl Prepared {
         } else {
             (State::Failed, format!("exit code {code}"), Some(code))
         };
-        WorkerReply::Done {
-            state: state.as_str().into(),
-            detail,
-            exit_code,
-            stdout: B64.encode(stdout),
-            stderr: B64.encode(stderr),
-            truncated: out_cut || err_cut,
-        }
+        WorkerReply::Done { state: state.as_str().into(), detail, exit_code }
     }
 }
 
@@ -381,15 +531,13 @@ fn kill_on_close_job(process: &OwnedHandle) -> io::Result<OwnedHandle> {
     Ok(job)
 }
 
-/// A pipe whose write end the child inherits; the read end stays ours.
-fn inheritable_pipe() -> io::Result<(OwnedHandle, OwnedHandle)> {
+/// An anonymous pipe as (read end, write end); neither is inheritable yet.
+fn pipe_pair() -> io::Result<(OwnedHandle, OwnedHandle)> {
     let (mut read, mut write) = (null_mut(), null_mut());
     if unsafe { CreatePipe(&mut read, &mut write, null(), 0) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let (read, write) = unsafe { (OwnedHandle::from_raw_handle(read), OwnedHandle::from_raw_handle(write)) };
-    make_inheritable(write.as_raw_handle())?;
-    Ok((read, write))
+    Ok(unsafe { (OwnedHandle::from_raw_handle(read), OwnedHandle::from_raw_handle(write)) })
 }
 
 fn make_inheritable(h: HANDLE) -> io::Result<()> {
@@ -399,15 +547,14 @@ fn make_inheritable(h: HANDLE) -> io::Result<()> {
     Ok(())
 }
 
-/// Keeps the first OUTPUT_CAP bytes and drains the rest, so the program never blocks on output.
-fn read_capped(mut pipe: File) -> (Vec<u8>, bool) {
-    let (mut kept, mut truncated, mut buf) = (Vec::new(), false, [0u8; 8192]);
+/// Passes output on as it comes, so the program never blocks on a full pipe.
+fn forward(mut pipe: File, stream: Stream, to: &mpsc::Sender<(Stream, Vec<u8>)>) {
+    let mut buf = [0u8; 8192];
     while let Ok(n @ 1..) = pipe.read(&mut buf) {
-        let room = OUTPUT_CAP - kept.len();
-        kept.extend_from_slice(&buf[..n.min(room)]);
-        truncated |= n > room;
+        if to.send((stream, buf[..n].to_vec())).is_err() {
+            return;
+        }
     }
-    (kept, truncated)
 }
 
 fn wide(s: &str) -> Vec<u16> {

@@ -57,6 +57,13 @@ process-run = {            ; an execution plan fixed by the broker before signin
   5: tstr,                 ; working directory: final path
   6: bool,                 ; listed: the host's policy names this executable
                            ; (false: allowed only by "*"; approvers are warned)
+  ? 7: tstr,               ; standard input, given in full and then closed
+  ? (                      ; a script, run by the executable (the interpreter)
+    8: tstr,               ; where the worker writes its copy: a fresh folder
+                           ; under %SystemRoot%\SystemTemp\PeerSudo
+    9: tstr,               ; its full text (the worker adds a BOM for PowerShell
+                           ; and uses the OEM code page for cmd.exe)
+  ),
 }
 
 execution-identity =

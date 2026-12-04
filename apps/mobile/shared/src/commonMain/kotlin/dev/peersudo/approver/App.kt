@@ -141,10 +141,12 @@ private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (Stri
                                 color = MaterialTheme.colorScheme.error,
                                 modifier = Modifier.padding(bottom = 6.dp),
                             )
-                            Field("実行ファイル", op.executable)
+                            Field(if (op.scriptText != null) "インタプリタ" else "実行ファイル", reveal(op.executable))
                             Field("ファイルの指紋（SHA-256）", hexEncode(op.executableDigest).take(16))
-                            Field("コマンドライン", wrapAtSpaces(op.commandLine))
-                            Field("作業フォルダ", op.workingDirectory)
+                            op.scriptText?.let { Field("スクリプト（全文）", wrapAtSpaces(reveal(it))) }
+                            Field("コマンドライン", wrapAtSpaces(reveal(op.commandLine)))
+                            op.stdin?.let { Field("標準入力（全部）", wrapAtSpaces(reveal(it))) }
+                            Field("作業フォルダ", reveal(op.workingDirectory))
                         }
                     }
                     Field("要求したユーザー", p.request.callerSid)
@@ -206,6 +208,40 @@ internal fun wrapAtSpaces(s: String) = buildString {
 }
 
 private fun Char.isAsciiPunctuation() = this in '!'..'/' || this in ':'..'@' || this in '['..'`' || this in '{'..'~'
+
+/**
+ * Shows characters that hide or reorder text (bidi controls, zero-width and
+ * other format or control characters, tag characters) as ⟨U+XXXX⟩, so what the
+ * approver reads is what runs. Line breaks and tabs stay; CR LF is one break.
+ */
+internal fun reveal(s: String) = buildString {
+    var i = 0
+    while (i < s.length) {
+        val c = s[i]
+        val pair = c.isHighSurrogate() && s.getOrNull(i + 1)?.isLowSurrogate() == true
+        val code = if (pair) 0x10000 + ((c.code - 0xD800) shl 10) + (s[i + 1].code - 0xDC00) else c.code
+        val hidden = when {
+            c == '\r' -> s.getOrNull(i + 1) != '\n'
+            c == '\n' || c == '\t' -> false
+            pair -> code in 0x1D173..0x1D17A || code in 0xE0000..0xE0FFF || code >= 0xF0000
+            else -> c.category in HIDDEN
+        }
+        when {
+            hidden -> append("⟨U+${code.toString(16).uppercase().padStart(4, '0')}⟩")
+            c != '\r' -> append(s, i, i + if (pair) 2 else 1)
+        }
+        i += if (pair) 2 else 1
+    }
+}
+
+private val HIDDEN = setOf(
+    CharCategory.CONTROL,
+    CharCategory.FORMAT,
+    CharCategory.LINE_SEPARATOR,
+    CharCategory.PARAGRAPH_SEPARATOR,
+    CharCategory.PRIVATE_USE,
+    CharCategory.SURROGATE,
+)
 
 @Composable
 private fun Field(name: String, value: String) {

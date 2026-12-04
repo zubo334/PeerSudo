@@ -3,11 +3,12 @@
 Cross-device authorization for privileged execution.
 
 中央の Relay に認可の権限を与えず、別の端末で署名した承認だけを根拠に特権操作を実行する、セルフホスト型の認可システム。
-扱う操作は、Windows サービスの再起動（v0.1）と、プログラムを管理者として実行すること（v0.2）。
+扱う操作は、Windows サービスの再起動（v0.1）と、プログラム（v0.2）やスクリプト（v0.3）を管理者として実行すること。
 
 ```powershell
 peersudo capability service.restart --name sshd
 peersudo run -- whoami.exe /groups
+peersudo invoke -c "Restart-Service sshd"
 ```
 
 設計の経緯は `6b0fcd1a-6b7c-83e8-a8f1-b4c229b48ac2.json`（ChatGPT での設計検討）にあり、v0.1 の仕様は Phase 12 にある。
@@ -146,9 +147,15 @@ peersudo run -- whoami.exe /groups
 peersudo run --cwd C:\tools -- some-tool.exe --flag "two words"
 ```
 
-承認されると、要求した本人のまま管理者権限（UAC の昇格トークン）でプログラムを動かし、終わったら出力を表示して、そのプログラムの終了コードで終わる。
-標準入力は閉じている。制限時間は 300 秒で、過ぎると止める。
-実行できるのは `.exe` と `.com` だけ（`.bat`、`.cmd`、PowerShell のスクリプトはまだ受け付けない）。
+承認されると、要求した本人のまま管理者権限（UAC の昇格トークン）でプログラムを動かし、出力を流して、そのプログラムの終了コードで終わる。
+制限時間は 300 秒で、過ぎると止める。
+実行ファイルとして渡せるのは `.exe` と `.com` で、スクリプトは `peersudo invoke`（v0.3）で渡す。
+
+標準入力は、ふだんは空。`--stdin` を付けると、CLI が自分の標準入力を最後まで読み（UTF-8、16 KiB まで）、要求に入れて署名し、承認画面に全部出してからプログラムに渡す。実行中に入力を足すことはできない。
+
+```powershell
+"y" | peersudo run --stdin -- some-tool.exe --ask
+```
 
 プログラム名は CLI が PATH から探して（カレントディレクトリは探さない）フルパスにし、ポリシーはそのフルパスで照合する。
 同じ名前でも別のファイルに解決されれば拒否される（Git Bash の PATH では `whoami` が Git の `whoami.exe` になる）。
@@ -182,8 +189,6 @@ callers = ["S-1-5-21-..."]
 `"*"` があると、登録していない実行ファイルも要求できる。その要求には broker が「登録外」と署名して入れ、承認画面に警告が出る。
 `"*"` がなければ、登録外の実行ファイルはその場で拒否され、承認端末には届かない。
 
-スクリプトの実行（v0.3 の予定）までは、`peersudo run -- powershell.exe -NoProfile -Command "..."` のようにインタプリタを実行ファイルとして要求できる。承認画面には、コマンドラインがそのまま出る。
-
 ### 守れないもの
 
 - 実行ファイルと同じフォルダや PATH から読み込まれる DLL、プログラムが読む設定やスクリプト、子プロセスの中身は固定できない。
@@ -191,6 +196,37 @@ callers = ["S-1-5-21-..."]
 - `"*"` は、承認できる人に管理者権限そのものを渡すのと同じ。登録外の要求に出る警告は、承認する人への注意で、制限ではない。
 - 最初から昇格しているシェル（SSH で直接入ったシェルなど）からは使えず、その場合は「昇格先のトークンがない」と断る。
   そうしたシェルは PeerSudo を通さずに管理者の操作ができるので、AI エージェントなど承認制にしたいものは、昇格していないシェル（ローカルの端末や Herdr の中）で動かす。
+
+## スクリプトの実行（v0.3）
+
+```powershell
+peersudo invoke fix-dns.ps1 -Adapter Ethernet       # pwsh（なければ Windows PowerShell）
+peersudo invoke cleanup.cmd C:\logs                  # cmd.exe
+peersudo invoke -c "Restart-Service sshd; Get-Service sshd"
+peersudo invoke --with python.exe report.py --since 7d
+```
+
+スクリプトの全文を要求に入れて署名し、承認画面に全部出す（64 KiB まで、UTF-8）。
+実行されるのは手元のファイルではなく、worker が書いたコピーなので、承認のあとに元のファイルを書き換えても実行される中身は変わらない。
+`.ps1` と `-c` は PowerShell、`.cmd` と `.bat` は cmd.exe が既定で、それ以外は `--with` でインタプリタを選ぶ。
+インタプリタは CLI がはっきり選んで要求に入れ、broker は推測しない。ポリシーの `executables` はインタプリタの実行ファイルで照合する。
+出力の流し方、標準入力（`--stdin`）、制限時間は `peersudo run` と同じ。
+
+### 仕組み
+
+- broker は、コピーを置くパスを `C:\Windows\SystemTemp\PeerSudo\<乱数>\script.<拡張子>` に決め、そのパスをインタプリタに渡すコマンドラインと一緒に署名する。
+  PowerShell には `-NoProfile -NonInteractive -ExecutionPolicy Bypass -File` を付け、cmd.exe には `/d /s /c` で渡す。
+- worker は、承認されたあとで新しいフォルダを作り（SYSTEM だけが書け、管理者は読める）、コピーを書いて、書き込みと削除を拒否して開いたまま中身を照合してから実行する。終わったらフォルダごと消す。
+  `SystemTemp` は SYSTEM と管理者しか書けない場所で、broker のアカウントも書けない。
+- インタプリタが読むバイト列は、承認画面の文字と同じ意味になるように worker が作る。PowerShell には BOM 付きの UTF-8 を渡す（Windows PowerShell は BOM がないと ANSI として読む）。
+  cmd.exe には OEM コードページ（日本語の環境では CP932）で渡し、そこで表せない文字があれば実行しない。
+- 承認アプリは、文字の向きを変える制御文字や幅のない文字など、見た目と中身をずらせる文字を `⟨U+202E⟩` のように見える形で出す（コマンドラインや標準入力も同じ）。
+
+### 守れないもの
+
+- 上の3種類以外のインタプリタには UTF-8 のまま渡す。UTF-8 として読まないインタプリタでは、ASCII 以外の文字を含むスクリプトの意味が承認画面と変わりうる。
+- cmd.exe のスクリプトに渡す引数では、`"` と `%` と改行を受け付けない（cmd.exe がそのまま渡せないため）。
+- スクリプトが読み込むほかのファイル（`Import-Module`、`call` など）は固定できない。
 
 ## 承認アプリ
 
@@ -245,7 +281,7 @@ Rust 側のテストはファイルと出力を比べるので、プロトコル
 
 ## まだ無いもの
 
-- 対話的な実行（標準入力、ConPTY）と、`.bat` / `.cmd` / PowerShell スクリプトの実行
+- 対話的な実行（実行中の入力、ConPTY）
 - Docker Compose と Tailscale のデプロイ構成
 - Relay の WebSocket / SSE（今はポーリング）
 - Android Key Attestation（broker は端末の鍵の保護を遠隔で確かめられない）

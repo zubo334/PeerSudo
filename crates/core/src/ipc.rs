@@ -11,7 +11,8 @@ pub const PROTOCOL_VERSION: u32 = 1;
 pub const REQUEST_PIPE: &str = r"\\.\pipe\peersudo\request";
 /// Open only to administrators and the configured transport account.
 pub const TRANSPORT_PIPE: &str = r"\\.\pipe\peersudo\transport";
-const MAX_FRAME: u64 = 256 * 1024;
+/// Room for an outbox batch carrying several requests with scripts.
+const MAX_FRAME: u64 = 4 << 20;
 
 #[derive(Serialize, Deserialize)]
 struct Frame<T> {
@@ -20,14 +21,32 @@ struct Frame<T> {
     body: T,
 }
 
-/// Replies `Created`, then `State` on every change until a terminal state, and
-/// `Output` after a run. Disconnecting while the request is pending cancels it.
+/// Replies `Created`, then `State` on every change until a terminal state; a
+/// run also streams `Output` and ends with `Exited` before its terminal state.
+/// Disconnecting while the request is pending cancels it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientRequest {
     ServiceRestart { service_name: String },
     /// The broker resolves, hashes and fixes all of this before anyone approves it.
-    Run { program: String, args: Vec<String>, cwd: String },
+    Run { program: String, args: Vec<String>, cwd: String, stdin: Option<String> },
+    /// Runs `script` with the `interpreter` program; `extension` (without the
+    /// dot, may be empty) is kept on the copy the interpreter reads.
+    Invoke {
+        interpreter: String,
+        script: String,
+        extension: String,
+        args: Vec<String>,
+        cwd: String,
+        stdin: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Stream {
+    Stdout,
+    Stderr,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -47,9 +66,10 @@ pub enum Reply {
     State { state: String, detail: Option<String> },
     Outbox { items: Vec<OutboxEntry> },
     Pending { request_ids: Vec<String> },
-    /// Base64 stdout/stderr of a run, each capped; `truncated` says output was dropped.
-    /// No exit code when the program was stopped at the timeout.
-    Output { exit_code: Option<u32>, stdout: String, stderr: String, truncated: bool },
+    /// Base64 output of a running program, as it comes.
+    Output { stream: Stream, data: String },
+    /// No exit code when the program was stopped at the timeout or never started.
+    Exited { exit_code: Option<u32> },
     Ok,
     Denied { reason: String },
     Error { message: String },

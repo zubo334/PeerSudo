@@ -14,6 +14,7 @@ mod worker;
 use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::mpsc::Receiver;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -22,7 +23,7 @@ use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Parser, Subcommand};
 use peersudo_core::ipc::{self, ClientRequest, OutboxEntry, Reply, TransportRequest};
 use peersudo_core::{Broker, Config, Error, Limits, Service, Store};
-use peersudo_protocol::{self as proto, Operation, PrivateKey, ProcessRun};
+use peersudo_protocol::{self as proto, Operation, PrivateKey, ProcessRun, Script};
 
 use crate::exec::Exec;
 use crate::pipe::{CLIENT_ACCESS, Pipe};
@@ -279,12 +280,16 @@ fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
     };
     let token = pipe.caller_token().context("cannot identify the caller")?;
     let caller = pipe::token_caller(&token)?;
-    let operation = match request {
-        ClientRequest::ServiceRestart { service_name } => Operation::service_restart(&service_name),
-        ClientRequest::Run { program, args, cwd } => match run_plan(svc, &token, &program, &args, &cwd) {
-            Ok(op) => op,
-            Err(reason) => return Ok(pipe.send(&Reply::Denied { reason })?),
-        },
+    let plan = match request {
+        ClientRequest::ServiceRestart { service_name } => Ok(Operation::service_restart(&service_name)),
+        ClientRequest::Run { program, args, cwd, stdin } => run_plan(svc, &token, &program, &cwd, &args, stdin, None),
+        ClientRequest::Invoke { interpreter, script, extension, args, cwd, stdin } => {
+            run_plan(svc, &token, &interpreter, &cwd, &args, stdin, Some((script, extension)))
+        }
+    };
+    let operation = match plan {
+        Ok(op) => op,
+        Err(reason) => return Ok(pipe.send(&Reply::Denied { reason })?),
     };
     let is_run = matches!(operation, Operation::ProcessRun(_));
     let submitted = match svc.submit(caller.clone(), operation) {
@@ -293,19 +298,19 @@ fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
         Err(e) => return Err(e.into()),
     };
     let id = submitted.request_id;
-    if is_run {
+    let output = is_run.then(|| {
         svc.executor().hold_token(id, token);
-    }
+        svc.executor().attach(id)
+    });
     let watched = (|| -> Result<()> {
         let expires_in_secs = svc.limits().approval_ttl.as_secs();
         pipe.send(&Reply::Created { request_id: hex::encode(id), expires_in_secs })?;
         let mut last = None;
         loop {
             let (state, detail) = svc.status(&id, &caller.user_sid)?;
-            if state.is_terminal()
-                && let Some(output) = svc.executor().finish(&id)
-            {
-                pipe.send(&output)?;
+            // A run emits all of its output before its state turns terminal.
+            for reply in output.iter().flat_map(Receiver::try_iter) {
+                pipe.send(&reply)?;
             }
             if last != Some(state) {
                 pipe.send(&Reply::State { state: state.as_str().into(), detail })?;
@@ -314,7 +319,14 @@ fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
             if state.is_terminal() {
                 return Ok(());
             }
-            std::thread::sleep(POLL);
+            match &output {
+                Some(rx) => {
+                    if let Ok(reply) = rx.recv_timeout(POLL) {
+                        pipe.send(&reply)?;
+                    }
+                }
+                None => std::thread::sleep(POLL),
+            }
             if !pipe.is_connected() {
                 bail!("client disconnected");
             }
@@ -329,20 +341,44 @@ fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
 }
 
 /// Turns what the CLI asked for into the plan the approver signs off on: the
-/// worker resolves and hashes the executable and the working directory.
-fn run_plan(svc: &Svc, token: &OwnedHandle, program: &str, args: &[String], cwd: &str) -> Result<Operation, String> {
+/// worker resolves and hashes the program and the working directory, and a
+/// script (text, extension) gets a fresh path for its copy.
+fn run_plan(
+    svc: &Svc,
+    token: &OwnedHandle,
+    program: &str,
+    cwd: &str,
+    args: &[String],
+    stdin: Option<String>,
+    script: Option<(String, String)>,
+) -> Result<Operation, String> {
     if !pipe::has_linked_elevation(token).map_err(|e| e.to_string())? {
         return Err("this shell has no separate elevated token to run with: it is already elevated \
                     (e.g. a plain SSH session) or the account is not an administrator"
             .into());
     }
+    if stdin.as_ref().is_some_and(|s| s.len() > plan::MAX_STDIN) {
+        return Err(format!("standard input may be at most {} KiB", plan::MAX_STDIN >> 10));
+    }
     let inspected = svc.executor().inspect(program, cwd)?;
+    let (command_line, script) = match script {
+        None => (plan::command_line(&inspected.executable, args)?, None),
+        Some((text, _)) if text.len() > plan::MAX_SCRIPT => {
+            return Err(format!("the script may be at most {} KiB", plan::MAX_SCRIPT >> 10));
+        }
+        Some((text, extension)) => {
+            let path = plan::script_path(&extension)?;
+            (plan::script_command_line(&inspected.executable, &path, args)?, Some(Script { path, text }))
+        }
+    };
     Ok(Operation::ProcessRun(ProcessRun {
-        command_line: plan::command_line(&inspected.executable, args)?,
+        command_line,
         executable: inspected.executable,
         executable_digest: inspected.digest,
         working_directory: inspected.cwd,
         listed: false, // set by Broker::submit from the policy
+        stdin,
+        script,
     }))
 }
 

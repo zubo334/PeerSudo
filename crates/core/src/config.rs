@@ -81,6 +81,8 @@ mod tests {
             command_line: String::new(),
             working_directory: String::new(),
             listed: false,
+            stdin: None,
+            script: None,
         }
     }
 

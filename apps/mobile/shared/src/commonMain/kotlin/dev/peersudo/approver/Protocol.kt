@@ -122,6 +122,8 @@ sealed interface Operation {
     /**
      * An execution plan the broker fixed before signing: exactly this runs.
      * [listed] is false when the host's policy allows it only through "*".
+     * With a script, [executable] is its interpreter and the worker runs a copy
+     * of [scriptText] at [scriptPath].
      */
     class ProcessRun(
         val executable: String,
@@ -129,20 +131,37 @@ sealed interface Operation {
         val commandLine: String,
         val workingDirectory: String,
         val listed: Boolean,
+        val stdin: String?,
+        val scriptPath: String?,
+        val scriptText: String?,
     ) : Operation {
-        override val summary get() = "${executable.substringAfterLast('\\')} を管理者として実行"
+        private val program get() = executable.substringAfterLast('\\')
+        override val summary get() =
+            if (scriptText != null) "スクリプトを管理者として実行（$program）" else "$program を管理者として実行"
     }
 
     companion object {
+        /** A field this app does not know could change what runs without being shown, so it refuses. */
+        private fun Map<Long, Any>.only(vararg keys: Long) = apply {
+            if (!keys.toSet().containsAll(this.keys)) throw ProtocolException("unknown operation field")
+        }
+
         fun decode(m: Map<Long, Any>): Operation = when (val type = m[0L]) {
-            "windows.service.restart" -> ServiceRestart(m.text(1))
-            "windows.process.run" -> ProcessRun(
-                m.text(2),
-                m.bytes(3, 32),
-                m.text(4),
-                m.text(5),
-                m[6L] as? Boolean ?: throw ProtocolException("field 6 must be a boolean"),
-            )
+            "windows.service.restart" -> ServiceRestart(m.only(0, 1).text(1))
+            "windows.process.run" -> {
+                m.only(0, 2, 3, 4, 5, 6, 7, 8, 9)
+                if ((8L in m) != (9L in m)) throw ProtocolException("a script needs both its path and its text")
+                ProcessRun(
+                    m.text(2),
+                    m.bytes(3, 32),
+                    m.text(4),
+                    m.text(5),
+                    m[6L] as? Boolean ?: throw ProtocolException("field 6 must be a boolean"),
+                    if (7L in m) m.text(7) else null,
+                    if (8L in m) m.text(8) else null,
+                    if (9L in m) m.text(9) else null,
+                )
+            }
             else -> throw ProtocolException("unknown operation $type")
         }
     }

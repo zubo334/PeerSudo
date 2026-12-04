@@ -4,8 +4,10 @@
 
 use peersudo_protocol::{
     self as proto, ApprovalDecision, ApprovalRequest, BrokerReceipt, Caller, EnrollmentCandidate, Envelope, Message,
-    Operation, PrivateKey, ProcessRun, VERSION, Verdict,
+    Operation, PrivateKey, ProcessRun, Script, VERSION, Verdict,
 };
+
+const SCRIPT: &str = r"C:\Windows\SystemTemp\PeerSudo\02020202020202020202020202020202\script.ps1";
 
 fn key(seed: &str) -> PrivateKey {
     PrivateKey::from_slice(&proto::sha256(seed.as_bytes())).unwrap()
@@ -57,11 +59,13 @@ fn vectors() -> serde_json::Value {
     let run_request = ApprovalRequest {
         request_id: [0x02; 16],
         operation: Operation::ProcessRun(ProcessRun {
-            executable: r"C:\Windows\System32\whoami.exe".into(),
+            executable: r"C:\Program Files\PowerShell\7\pwsh.exe".into(),
             executable_digest: [0xab; 32],
-            command_line: r#""C:\Windows\System32\whoami.exe" /groups "two words""#.into(),
+            command_line: format!(r#""C:\Program Files\PowerShell\7\pwsh.exe" -NoProfile -File {SCRIPT} "two words""#),
             working_directory: r"C:\Users\me".into(),
             listed: false,
+            stdin: Some("y\n".into()),
+            script: Some(Script { path: SCRIPT.into(), text: "Restart-Service sshd\r\n# 再起動\r\n".into() }),
         }),
         execution_identity: "requester_elevated".into(),
         ..request.clone()
@@ -118,6 +122,12 @@ fn vectors_verify() {
     EnrollmentCandidate::open(&bytes("enrollment_candidate")).unwrap();
     let (run, run_digest) = proto::open::<ApprovalRequest>(&bytes("run_request"), &broker).unwrap();
     assert_eq!(run_digest.to_vec(), bytes("run_request_digest"));
-    assert!(matches!(run.operation, Operation::ProcessRun(ref r) if r.working_directory == r"C:\Users\me"));
+    let Operation::ProcessRun(r) = &run.operation else { panic!("not a run") };
+    assert_eq!((r.working_directory.as_str(), r.stdin.as_deref()), (r"C:\Users\me", Some("y\n")));
+    assert_eq!(r.script.as_ref().map(|s| s.path.as_str()), Some(SCRIPT));
+    let bare = ProcessRun { stdin: None, script: None, ..r.clone() };
+    let reencoded = proto::encode(&ApprovalRequest { operation: Operation::ProcessRun(bare.clone()), ..run.clone() });
+    let back: ApprovalRequest = minicbor::decode(&reencoded).unwrap();
+    assert_eq!(back.operation, Operation::ProcessRun(bare), "the optional fields are left out, not sent empty");
     proto::open::<ApprovalDecision>(&bytes("run_decision_approve"), &approver).unwrap();
 }
