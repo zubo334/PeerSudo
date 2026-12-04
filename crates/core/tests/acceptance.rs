@@ -12,6 +12,16 @@ use peersudo_protocol::{
 use tempfile::TempDir;
 
 const USER: &str = "S-1-5-21-1000";
+const WHOAMI: &str = r"C:\Windows\System32\whoami.exe";
+
+fn run(executable: &str) -> Operation {
+    Operation::ProcessRun(proto::ProcessRun {
+        executable: executable.into(),
+        executable_digest: [9; 32],
+        command_line: format!("\"{executable}\" /all"),
+        working_directory: r"C:\".into(),
+    })
+}
 
 struct Mock {
     runs: AtomicUsize,
@@ -19,7 +29,7 @@ struct Mock {
 }
 
 impl Executor for &Mock {
-    fn prepare(&self, _op: &Operation) -> Result<Run<'_>, String> {
+    fn prepare(&self, _id: &proto::Id, _op: &Operation) -> Result<Run<'_>, String> {
         let state = self.prepare.clone()?;
         let mock: &Mock = self;
         Ok(Box::new(move |_timeout: Duration| {
@@ -40,11 +50,20 @@ fn config() -> Config {
         transport_sid: USER.into(),
         policy: Policy {
             revision: 1,
-            rules: vec![Rule {
-                operation: Operation::SERVICE_RESTART.into(),
-                services: vec!["Spooler".into()],
-                callers: vec![USER.into()],
-            }],
+            rules: vec![
+                Rule {
+                    operation: Operation::SERVICE_RESTART.into(),
+                    callers: vec![USER.into()],
+                    services: vec!["Spooler".into()],
+                    executables: vec![],
+                },
+                Rule {
+                    operation: Operation::PROCESS_RUN.into(),
+                    callers: vec![USER.into()],
+                    services: vec![],
+                    executables: vec![WHOAMI.into()],
+                },
+            ],
         },
     }
 }
@@ -310,9 +329,19 @@ fn ac014_policy_is_enforced_by_the_broker() {
     assert!(denied(broker.submit(caller(), Operation::service_restart("sshd"))));
     let stranger = Caller { user_sid: "S-1-5-21-2000".into(), ..caller() };
     assert!(denied(broker.submit(stranger, restart())));
-    let other_op = Operation { kind: "windows.service.stop".into(), service_name: "Spooler".into() };
-    assert!(denied(broker.submit(caller(), other_op)));
+    assert!(denied(broker.submit(caller(), run(r"C:\Windows\System32\cmd.exe"))));
     assert!(broker.pending_ids().unwrap().is_empty());
+}
+
+#[test]
+fn runs_are_signed_with_the_plan_and_the_elevated_identity() {
+    let host = Host::new();
+    let mut broker = host.start(Limits::default());
+    let req = broker.submit(caller(), run(&WHOAMI.to_ascii_uppercase())).unwrap();
+    let (signed, _) = proto::open::<ApprovalRequest>(&req.message, host.broker_key.verifying_key()).unwrap();
+    assert_eq!(signed.operation, run(&WHOAMI.to_ascii_uppercase()));
+    assert_eq!(signed.execution_identity, "requester_elevated");
+    assert_eq!(Limits::default().timeout_for(&signed.operation), Duration::from_secs(300));
 }
 
 #[test]

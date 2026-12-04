@@ -13,7 +13,11 @@ peersudo-core.workspace = true
 peersudo-protocol.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+sha2.workspace = true
 
 [target."cfg(windows)".dependencies]
 windows-service.workspace = true
 windows-sys.workspace = true
+
+[target."cfg(windows)".dev-dependencies]
+windows-sys = { workspace = true, features = ["Win32_UI_Shell"] }

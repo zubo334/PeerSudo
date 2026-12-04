@@ -29,7 +29,7 @@ approval-request = {       ; signed by the broker
   6: id,                   ; request_id
   7: caller,
   8: operation,
-  9: "delegated_service_account", ; execution_identity
+  9: execution-identity,
   10: uint,                ; policy_revision
   11: uint,                ; trust_revision
   12: unix-time,           ; issued_at
@@ -42,10 +42,24 @@ caller = {                 ; taken from the OS token by the broker, never from t
   2: uint,                 ; session id
 }
 
-operation = {
+operation = service-restart / process-run
+
+service-restart = {
   0: "windows.service.restart",
   1: tstr,                 ; service name
 }
+
+process-run = {            ; an execution plan fixed by the broker before signing
+  0: "windows.process.run",
+  2: tstr,                 ; executable: final path (no \\?\ prefix)
+  3: hash,                 ; SHA-256 of the executable's contents
+  4: tstr,                 ; the exact command line passed to CreateProcess
+  5: tstr,                 ; working directory: final path
+}
+
+execution-identity =
+  "delegated_service_account" /  ; service-restart: the broker's own restricted account
+  "requester_elevated"           ; process-run: the requester's linked elevated token
 
 approval-decision = {      ; signed by an approver
   0: 1,

@@ -3,7 +3,6 @@
 
 use std::io::{self, BufRead, Read, Write};
 
-use peersudo_protocol::Operation;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
@@ -21,12 +20,14 @@ struct Frame<T> {
     body: T,
 }
 
+/// Replies `Created`, then `State` on every change until a terminal state, and
+/// `Output` after a run. Disconnecting while the request is pending cancels it.
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(tag = "op", rename_all = "snake_case")]
 pub enum ClientRequest {
-    /// Replies `Created`, then `State` on every change until a terminal state.
-    /// Disconnecting while the request is pending cancels it.
-    Submit { operation: Operation },
+    ServiceRestart { service_name: String },
+    /// The broker resolves, hashes and fixes all of this before anyone approves it.
+    Run { program: String, args: Vec<String>, cwd: String },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -46,6 +47,9 @@ pub enum Reply {
     State { state: String, detail: Option<String> },
     Outbox { items: Vec<OutboxEntry> },
     Pending { request_ids: Vec<String> },
+    /// Base64 stdout/stderr of a run, each capped; `truncated` says output was dropped.
+    /// No exit code when the program was stopped at the timeout.
+    Output { exit_code: Option<u32>, stdout: String, stderr: String, truncated: bool },
     Ok,
     Denied { reason: String },
     Error { message: String },

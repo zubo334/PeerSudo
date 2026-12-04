@@ -150,21 +150,110 @@ macro_rules! message {
     };
 }
 
-#[derive(Debug, Clone, PartialEq, Encode, Decode, serde::Serialize, serde::Deserialize)]
-#[cbor(map)]
-pub struct Operation {
-    #[n(0)]
-    #[serde(rename = "type")]
-    pub kind: String,
-    #[n(1)]
-    pub service_name: String,
+/// What a request asks for. CBOR: a map whose key 0 is the type (see `specs/protocol.cddl`).
+#[derive(Debug, Clone, PartialEq)]
+pub enum Operation {
+    ServiceRestart { service_name: String },
+    ProcessRun(ProcessRun),
+}
+
+/// An execution plan fixed by the broker before signing (Phase 9-B §5): the
+/// approver sees exactly what will run, and the worker refuses anything else.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcessRun {
+    /// Final path of the executable, resolved by the broker.
+    pub executable: String,
+    /// SHA-256 of the executable's contents.
+    pub executable_digest: Hash,
+    /// The exact command line handed to CreateProcess.
+    pub command_line: String,
+    pub working_directory: String,
 }
 
 impl Operation {
     pub const SERVICE_RESTART: &'static str = "windows.service.restart";
+    pub const PROCESS_RUN: &'static str = "windows.process.run";
 
     pub fn service_restart(name: &str) -> Operation {
-        Operation { kind: Self::SERVICE_RESTART.into(), service_name: name.into() }
+        Operation::ServiceRestart { service_name: name.into() }
+    }
+
+    pub fn kind(&self) -> &'static str {
+        match self {
+            Operation::ServiceRestart { .. } => Self::SERVICE_RESTART,
+            Operation::ProcessRun(_) => Self::PROCESS_RUN,
+        }
+    }
+
+    /// Who the operation runs as, stated in the signed request.
+    pub fn execution_identity(&self) -> &'static str {
+        match self {
+            Operation::ServiceRestart { .. } => "delegated_service_account",
+            Operation::ProcessRun(_) => "requester_elevated",
+        }
+    }
+}
+
+impl fmt::Display for Operation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Operation::ServiceRestart { service_name } => write!(f, "restart service {service_name}"),
+            Operation::ProcessRun(run) => write!(f, "run {} (in {})", run.command_line, run.working_directory),
+        }
+    }
+}
+
+impl<C> Encode<C> for Operation {
+    fn encode<W: minicbor::encode::Write>(
+        &self,
+        e: &mut Encoder<W>,
+        _: &mut C,
+    ) -> Result<(), minicbor::encode::Error<W::Error>> {
+        match self {
+            Operation::ServiceRestart { service_name } => {
+                e.map(2)?.u8(0)?.str(Self::SERVICE_RESTART)?.u8(1)?.str(service_name)?;
+            }
+            Operation::ProcessRun(run) => {
+                e.map(5)?.u8(0)?.str(Self::PROCESS_RUN)?;
+                e.u8(2)?.str(&run.executable)?.u8(3)?.bytes(&run.executable_digest)?;
+                e.u8(4)?.str(&run.command_line)?.u8(5)?.str(&run.working_directory)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl<'b, C> Decode<'b, C> for Operation {
+    fn decode(d: &mut Decoder<'b>, _: &mut C) -> Result<Self, minicbor::decode::Error> {
+        use minicbor::decode::Error as E;
+        let fields = d.map()?.ok_or_else(|| E::message("operation must be a definite map"))?;
+        let (mut kind, mut service, mut executable, mut digest, mut command_line, mut cwd) =
+            (None, None, None, None, None, None);
+        for _ in 0..fields {
+            match d.u32()? {
+                0 => kind = Some(d.str()?),
+                1 => service = Some(d.str()?),
+                2 => executable = Some(d.str()?),
+                3 => digest = Some(d.bytes()?),
+                4 => command_line = Some(d.str()?),
+                5 => cwd = Some(d.str()?),
+                _ => return Err(E::message("unknown operation field")),
+            }
+        }
+        let missing = || E::message("operation field missing");
+        match kind {
+            Some(Self::SERVICE_RESTART) => Ok(Operation::service_restart(service.ok_or_else(missing)?)),
+            Some(Self::PROCESS_RUN) => Ok(Operation::ProcessRun(ProcessRun {
+                executable: executable.ok_or_else(missing)?.into(),
+                executable_digest: digest
+                    .ok_or_else(missing)?
+                    .try_into()
+                    .map_err(|_| E::message("executable digest must be 32 bytes"))?,
+                command_line: command_line.ok_or_else(missing)?.into(),
+                working_directory: cwd.ok_or_else(missing)?.into(),
+            })),
+            _ => Err(E::message("unknown operation type")),
+        }
     }
 }
 

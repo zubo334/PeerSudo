@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+base64.workspace = true
 clap.workspace = true
 peersudo-core.workspace = true
 peersudo-protocol.workspace = true

@@ -25,11 +25,25 @@ class ProtocolTest {
     @Test
     fun rustRequestVerifiesAndDecodes() {
         val p = pending()
-        assertEquals("sshd", p.request.serviceName)
-        assertEquals("windows.service.restart", p.request.operation)
+        assertEquals("sshd", (p.request.operation as Operation.ServiceRestart).serviceName)
+        assertEquals("delegated_service_account", p.request.executionIdentity)
         assertEquals("S-1-5-21-1-2-3-1001", p.request.callerSid)
         assertEquals(1_796_210_120L, p.request.expiresAt)
         assertContentEquals(bytes("request_digest"), p.digest)
+    }
+
+    @Test
+    fun rustRunRequestShowsTheWholePlanAndDecidesByteForByte() {
+        val p = verifyPending(listOf(pin), listOf("02".repeat(16) to bytes("run_request"))).single()
+        val run = p.request.operation as Operation.ProcessRun
+        assertEquals("""C:\Windows\System32\whoami.exe""", run.executable)
+        assertContentEquals(ByteArray(32) { 0xab.toByte() }, run.executableDigest)
+        assertEquals(""""C:\Windows\System32\whoami.exe" /groups "two words"""", run.commandLine)
+        assertEquals("""C:\Users\me""", run.workingDirectory)
+        assertEquals("requester_elevated", p.request.executionIdentity)
+        assertContentEquals(bytes("run_request_digest"), p.digest)
+        val rust = Protocol.parse(bytes("run_decision_approve"))
+        assertContentEquals(rust.payload, unsignedDecision(p, bytes("approver_public_key"), approve = true).payload)
     }
 
     @Test

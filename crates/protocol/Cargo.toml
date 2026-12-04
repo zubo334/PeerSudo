@@ -8,7 +8,6 @@ rust-version.workspace = true
 minicbor.workspace = true
 p256.workspace = true
 rand_core.workspace = true
-serde.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]

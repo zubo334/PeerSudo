@@ -111,6 +111,33 @@ object Protocol {
 
 class ProtocolException(message: String) : Exception(message)
 
+sealed interface Operation {
+    /** One line for lists and the biometric prompt. */
+    val summary: String
+
+    class ServiceRestart(val serviceName: String) : Operation {
+        override val summary get() = "$serviceName を再起動"
+    }
+
+    /** An execution plan the broker fixed before signing: exactly this runs. */
+    class ProcessRun(
+        val executable: String,
+        val executableDigest: ByteArray,
+        val commandLine: String,
+        val workingDirectory: String,
+    ) : Operation {
+        override val summary get() = "${executable.substringAfterLast('\\')} を管理者として実行"
+    }
+
+    companion object {
+        fun decode(m: Map<Long, Any>): Operation = when (val type = m[0L]) {
+            "windows.service.restart" -> ServiceRestart(m.text(1))
+            "windows.process.run" -> ProcessRun(m.text(2), m.bytes(3, 32), m.text(4), m.text(5))
+            else -> throw ProtocolException("unknown operation $type")
+        }
+    }
+}
+
 class ApprovalRequest(
     val deploymentId: String,
     val hostId: String,
@@ -118,8 +145,8 @@ class ApprovalRequest(
     val brokerEpoch: ByteArray,
     val requestId: ByteArray,
     val callerSid: String,
-    val operation: String,
-    val serviceName: String,
+    val operation: Operation,
+    val executionIdentity: String,
     val issuedAt: Long,
     val expiresAt: Long,
 ) {
@@ -127,7 +154,8 @@ class ApprovalRequest(
         fun decode(payload: ByteArray): ApprovalRequest {
             val m = Protocol.fields(payload, "approval_request")
             val caller = m[7L] as? Map<*, *> ?: throw ProtocolException("caller")
-            val operation = m[8L] as? Map<*, *> ?: throw ProtocolException("operation")
+            @Suppress("UNCHECKED_CAST")
+            val operation = m[8L] as? Map<Long, Any> ?: throw ProtocolException("operation")
             return ApprovalRequest(
                 deploymentId = m.text(2),
                 hostId = m.text(3),
@@ -135,8 +163,8 @@ class ApprovalRequest(
                 brokerEpoch = m.bytes(5, 16),
                 requestId = m.bytes(6, 16),
                 callerSid = caller[0L] as? String ?: throw ProtocolException("caller sid"),
-                operation = operation[0L] as? String ?: throw ProtocolException("operation type"),
-                serviceName = operation[1L] as? String ?: throw ProtocolException("service name"),
+                operation = Operation.decode(operation),
+                executionIdentity = m.text(9),
                 issuedAt = m.uint(12),
                 expiresAt = m.uint(13),
             )

@@ -1,22 +1,38 @@
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 
 use windows_service::service::{ServiceControl, ServiceControlAccept, ServiceExitCode, ServiceState, ServiceStatus, ServiceType};
 use windows_service::service_control_handler::{self, ServiceControlHandlerResult, ServiceStatusHandle};
 use windows_service::{define_windows_service, service_dispatcher};
 
-use crate::SERVICE_NAME;
+/// Sets everything up and returns; the service's work happens on background threads.
+type Start = Box<dyn FnOnce() -> anyhow::Result<()> + Send>;
 
-static DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
+struct Hosted {
+    name: &'static str,
+    error_log: PathBuf,
+    start: Mutex<Option<Start>>,
+}
+
+static HOSTED: OnceLock<Hosted> = OnceLock::new();
 static STATUS: OnceLock<ServiceStatusHandle> = OnceLock::new();
+/// The thread in service_main, woken by the stop handler.
+static MAIN: OnceLock<std::thread::Thread> = OnceLock::new();
+static STOPPING: AtomicBool = AtomicBool::new(false);
 
 define_windows_service!(ffi_service_main, service_main);
 
-pub fn run(dir: PathBuf) -> anyhow::Result<()> {
-    DATA_DIR.set(dir).expect("run is called once");
-    service_dispatcher::start(SERVICE_NAME, ffi_service_main)?;
+/// Runs as the Windows service `name`. A service has no console, so a startup
+/// failure is written to `error_log`.
+pub fn run(name: &'static str, error_log: PathBuf, start: impl FnOnce() -> anyhow::Result<()> + Send + 'static) -> anyhow::Result<()> {
+    let hosted = Hosted { name, error_log, start: Mutex::new(Some(Box::new(start))) };
+    if HOSTED.set(hosted).is_err() {
+        anyhow::bail!("a service is already hosted in this process");
+    }
+    service_dispatcher::start(name, ffi_service_main)?;
     Ok(())
 }
 
@@ -36,26 +52,35 @@ fn report(state: ServiceState, exit_code: u32) {
 }
 
 fn service_main(_args: Vec<OsString>) {
-    let handler = service_control_handler::register(SERVICE_NAME, |control| match control {
-        // Exiting mid-execution is safe: on restart that request becomes ExecutionUnknown.
+    let hosted = HOSTED.get().expect("set in run");
+    let _ = MAIN.set(std::thread::current());
+    // Answer the SCM first, then stop: exiting inside the handler makes the stop request look failed.
+    let handler = service_control_handler::register(hosted.name, |control| match control {
         ServiceControl::Stop => {
-            report(ServiceState::Stopped, 0);
-            std::process::exit(0)
+            report(ServiceState::StopPending, 0);
+            STOPPING.store(true, Ordering::SeqCst);
+            if let Some(main) = MAIN.get() {
+                main.unpark();
+            }
+            ServiceControlHandlerResult::NoError
         }
         ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
         _ => ServiceControlHandlerResult::NotImplemented,
     });
     let Ok(handle) = handler else { return };
     let _ = STATUS.set(handle);
-    let dir = DATA_DIR.get().expect("set in run");
-    match crate::start(dir) {
-        Ok(svc) => {
+    let start = hosted.start.lock().ok().and_then(|mut s| s.take()).expect("service_main runs once");
+    match start() {
+        Ok(()) => {
             report(ServiceState::Running, 0);
-            crate::expire_forever(&svc)
+            while !STOPPING.load(Ordering::SeqCst) {
+                std::thread::park();
+            }
+            // Leaving mid-execution is safe: on restart that request becomes ExecutionUnknown.
+            report(ServiceState::Stopped, 0);
         }
         Err(e) => {
-            // A service has no console; leave the reason next to the config.
-            let _ = std::fs::write(dir.join("broker-error.log"), format!("{e:#}\n"));
+            let _ = std::fs::write(&hosted.error_log, format!("{e:#}\n"));
             report(ServiceState::Stopped, 1);
         }
     }

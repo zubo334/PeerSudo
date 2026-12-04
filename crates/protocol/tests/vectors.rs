@@ -4,7 +4,7 @@
 
 use peersudo_protocol::{
     self as proto, ApprovalDecision, ApprovalRequest, BrokerReceipt, Caller, EnrollmentCandidate, Envelope, Message,
-    Operation, PrivateKey, VERSION, Verdict,
+    Operation, PrivateKey, ProcessRun, VERSION, Verdict,
 };
 
 fn key(seed: &str) -> PrivateKey {
@@ -54,6 +54,23 @@ fn vectors() -> serde_json::Value {
         detail: Some("running".into()),
     };
     let candidate = EnrollmentCandidate::new(approver.verifying_key(), "pixel");
+    let run_request = ApprovalRequest {
+        request_id: [0x02; 16],
+        operation: Operation::ProcessRun(ProcessRun {
+            executable: r"C:\Windows\System32\whoami.exe".into(),
+            executable_digest: [0xab; 32],
+            command_line: r#""C:\Windows\System32\whoami.exe" /groups "two words""#.into(),
+            working_directory: r"C:\Users\me".into(),
+        }),
+        execution_identity: "requester_elevated".into(),
+        ..request.clone()
+    };
+    let run_cose = proto::sign(&broker, &run_request);
+    let run_digest = Envelope::parse(&run_cose).unwrap().payload_digest();
+    let run_approve = proto::sign(
+        &approver,
+        &ApprovalDecision::for_request(&run_request, run_digest, approver.verifying_key(), Verdict::Approve),
+    );
     serde_json::json!({
         "broker_private_key": hex::encode(broker.to_bytes()),
         "broker_public_key": hex::encode(proto::public_key_bytes(broker.verifying_key())),
@@ -67,6 +84,9 @@ fn vectors() -> serde_json::Value {
         "decision_reject": hex::encode(decision(Verdict::Reject)),
         "receipt": hex::encode(proto::sign(&broker, &receipt)),
         "enrollment_candidate": hex::encode(proto::sign(&approver, &candidate)),
+        "run_request": hex::encode(&run_cose),
+        "run_request_digest": hex::encode(run_digest),
+        "run_decision_approve": hex::encode(&run_approve),
     })
 }
 
@@ -95,4 +115,8 @@ fn vectors_verify() {
     assert_eq!(d.verdict, Verdict::Approve);
     proto::open::<BrokerReceipt>(&bytes("receipt"), &broker).unwrap();
     EnrollmentCandidate::open(&bytes("enrollment_candidate")).unwrap();
+    let (run, run_digest) = proto::open::<ApprovalRequest>(&bytes("run_request"), &broker).unwrap();
+    assert_eq!(run_digest.to_vec(), bytes("run_request_digest"));
+    assert!(matches!(run.operation, Operation::ProcessRun(ref r) if r.working_directory == r"C:\Users\me"));
+    proto::open::<ApprovalDecision>(&bytes("run_decision_approve"), &approver).unwrap();
 }

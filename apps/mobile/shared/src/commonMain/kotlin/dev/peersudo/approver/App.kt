@@ -108,7 +108,7 @@ private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (Stri
         items(pending, key = { it.requestId }) { p ->
             Card(onClick = { selected = p }, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
-                    Text("${p.request.serviceName} を再起動", style = MaterialTheme.typography.titleMedium)
+                    Text(p.request.operation.summary, style = MaterialTheme.typography.titleMedium)
                     Text("${p.pin.hostId}（${p.pin.deploymentId}）")
                     Text("残り ${secondsLeft(p)} 秒")
                 }
@@ -118,11 +118,24 @@ private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (Stri
     selected?.let { p ->
         AlertDialog(
             onDismissRequest = { selected = null },
-            title = { Text("${p.request.serviceName} を再起動") },
+            title = { Text(p.request.operation.summary) },
             text = {
-                Column {
+                Column(Modifier.verticalScroll(rememberScrollState())) {
                     Field("ホスト", "${p.pin.hostId}（${p.pin.deploymentId}）")
-                    Field("操作", p.request.operation)
+                    when (val op = p.request.operation) {
+                        is Operation.ServiceRestart -> Field("操作", "windows.service.restart ${op.serviceName}")
+                        is Operation.ProcessRun -> {
+                            Text(
+                                "このプログラムを、要求したユーザーの管理者権限で実行します。何をするかは、実行ファイルとコマンドラインで判断してください。",
+                                color = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.padding(bottom = 6.dp),
+                            )
+                            Field("実行ファイル", op.executable)
+                            Field("ファイルの指紋（SHA-256）", hexEncode(op.executableDigest).take(16))
+                            Field("コマンドライン", op.commandLine)
+                            Field("作業フォルダ", op.workingDirectory)
+                        }
+                    }
                     Field("要求したユーザー", p.request.callerSid)
                     Field("要求 ID", p.requestId)
                     Field("内容の指紋", hexEncode(p.digest).take(16))
@@ -146,13 +159,16 @@ private suspend fun decide(keys: ApproverKeys, settings: AppSettings, p: Pending
     val verb = if (approve) "承認" else "拒否"
     try {
         val unsigned = unsignedDecision(p, keys.publicKey(), approve)
-        val signature = keys.signWithBiometrics("要求を$verb", "${p.pin.hostId}: ${p.request.serviceName} を再起動", unsigned.toSign)
+        val signature = keys.signWithBiometrics("要求を$verb", "${p.pin.hostId}: ${p.request.operation.summary}", unsigned.toSign)
         Relay(settings.relayUrl).postDecision(p.requestId, unsigned.seal(signature))
         val entry = HistoryEntry(
             requestId = p.requestId,
             hostId = p.pin.hostId,
             deploymentId = p.pin.deploymentId,
-            operation = "${p.request.operation} ${p.request.serviceName}",
+            operation = when (val op = p.request.operation) {
+                is Operation.ServiceRestart -> "windows.service.restart ${op.serviceName}"
+                is Operation.ProcessRun -> op.commandLine
+            },
             approved = approve,
             atMillis = Clock.System.now().toEpochMilliseconds(),
         )

@@ -95,8 +95,8 @@ fn main() -> Result<()> {
             for entry in list.requests {
                 match verify(&pin, &entry.message) {
                     Ok((req, _)) => println!(
-                        "{} {} {} by {} (expires at {})",
-                        entry.request_id, req.operation.kind, req.operation.service_name, req.caller.user_sid, req.expires_at
+                        "{} {} as {} by {} (expires at {})",
+                        entry.request_id, req.operation, req.execution_identity, req.caller.user_sid, req.expires_at
                     ),
                     Err(e) => eprintln!("{}: ignored, {e:#}", entry.request_id),
                 }
@@ -169,6 +169,6 @@ fn decide(ctx: &Ctx, request_id: &str, verdict: Verdict) -> Result<()> {
     }
     let decision = ApprovalDecision::for_request(&req, digest, key.verifying_key(), verdict);
     ctx.post(&format!("/v1/requests/{request_id}/decisions"), &proto::sign(&key, &decision))?;
-    println!("sent {verdict:?} for {} {}", req.operation.kind, req.operation.service_name);
+    println!("sent {verdict:?} for {}", req.operation);
     Ok(())
 }

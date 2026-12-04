@@ -18,12 +18,12 @@ use windows_sys::Win32::Security::Authorization::{
 };
 use windows_sys::Win32::Security::{
     GetTokenInformation, PSID, RevertToSelf, SECURITY_ATTRIBUTES, TOKEN_GROUPS, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
-    TOKEN_USER, TokenGroups, TokenSessionId, TokenUser,
+    TOKEN_USER, TokenElevationType, TokenGroups, TokenSessionId, TokenUser,
 };
 use windows_sys::Win32::Storage::FileSystem::{FILE_FLAG_FIRST_PIPE_INSTANCE, FlushFileBuffers, PIPE_ACCESS_DUPLEX};
 use windows_sys::Win32::System::Pipes::{
-    ConnectNamedPipe, CreateNamedPipeW, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE, PIPE_REJECT_REMOTE_CLIENTS,
-    PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
+    ConnectNamedPipe, CreateNamedPipeW, GetNamedPipeClientProcessId, ImpersonateNamedPipeClient, PIPE_READMODE_BYTE,
+    PIPE_REJECT_REMOTE_CLIENTS, PIPE_TYPE_BYTE, PIPE_WAIT, PeekNamedPipe,
 };
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetCurrentThread, OpenProcessToken, OpenThreadToken};
 
@@ -134,15 +134,25 @@ impl Pipe {
         ipc::send(self.reader.get_mut(), msg)
     }
 
+    pub fn client_process_id(&self) -> io::Result<u32> {
+        let mut pid = 0;
+        if unsafe { GetNamedPipeClientProcessId(self.reader.get_ref().as_raw_handle(), &mut pid) } == 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(pid)
+    }
+
     pub fn is_connected(&self) -> bool {
         let mut available = 0;
         let h = self.reader.get_ref().as_raw_handle();
         unsafe { PeekNamedPipe(h, null_mut(), 0, null_mut(), &mut available, null_mut()) != 0 }
     }
 
-    /// The caller as the OS authenticated it (SEC-009). Windows only allows
-    /// this after the first read from the pipe.
-    pub fn caller(&self) -> io::Result<Caller> {
+    /// The caller's token as the OS authenticated it (SEC-009), at identification
+    /// level: enough to read it, and for the SYSTEM worker to take its linked
+    /// elevated token, not to act as the caller. Windows only allows this after
+    /// the first read from the pipe.
+    pub fn caller_token(&self) -> io::Result<OwnedHandle> {
         let h = self.reader.get_ref().as_raw_handle();
         unsafe {
             if ImpersonateNamedPipeClient(h) == 0 {
@@ -158,9 +168,17 @@ impl Pipe {
             if opened == 0 {
                 return Err(err);
             }
-            token_caller(&OwnedHandle::from_raw_handle(token))
+            Ok(OwnedHandle::from_raw_handle(token))
         }
     }
+}
+
+/// True for a UAC split token's filtered half: the only kind that has an
+/// elevated linked token to run with.
+pub fn has_linked_elevation(token: &OwnedHandle) -> io::Result<bool> {
+    const TOKEN_ELEVATION_TYPE_LIMITED: i32 = 3;
+    let info = token_info(token, TokenElevationType)?;
+    Ok(unsafe { *info.as_ptr().cast::<i32>() } == TOKEN_ELEVATION_TYPE_LIMITED)
 }
 
 impl Drop for Pipe {
@@ -178,7 +196,7 @@ pub fn current_user() -> io::Result<Caller> {
     token_caller(&unsafe { OwnedHandle::from_raw_handle(token) })
 }
 
-fn token_caller(token: &OwnedHandle) -> io::Result<Caller> {
+pub fn token_caller(token: &OwnedHandle) -> io::Result<Caller> {
     let user = token_info(token, TokenUser)?;
     let groups = token_info(token, TokenGroups)?;
     let session = token_info(token, TokenSessionId)?;
@@ -197,7 +215,7 @@ fn token_caller(token: &OwnedHandle) -> io::Result<Caller> {
 }
 
 /// Returns the information in a u64 buffer so the structs inside are aligned.
-fn token_info(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
+pub fn token_info(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result<Vec<u64>> {
     let h = token.as_raw_handle();
     let mut len = 0;
     unsafe { GetTokenInformation(h, class, null_mut(), 0, &mut len) };
@@ -208,7 +226,7 @@ fn token_info(token: &OwnedHandle, class: TOKEN_INFORMATION_CLASS) -> io::Result
     Ok(buf)
 }
 
-unsafe fn sid_string(sid: PSID) -> io::Result<String> {
+pub unsafe fn sid_string(sid: PSID) -> io::Result<String> {
     let mut p = null_mut();
     if unsafe { ConvertSidToStringSidW(sid, &mut p) } == 0 {
         return Err(io::Error::last_os_error());

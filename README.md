@@ -3,10 +3,11 @@
 Cross-device authorization for privileged execution.
 
 中央の Relay に認可の権限を与えず、別の端末で署名した承認だけを根拠に特権操作を実行する、セルフホスト型の認可システム。
-v0.1 で扱う操作は Windows サービスの再起動（`windows.service.restart`）だけ。
+扱う操作は、Windows サービスの再起動（v0.1）と、プログラムを管理者として実行すること（v0.2）。
 
 ```powershell
 peersudo capability service.restart --name sshd
+peersudo run -- whoami.exe /groups
 ```
 
 設計の経緯は `6b0fcd1a-6b7c-83e8-a8f1-b4c229b48ac2.json`（ChatGPT での設計検討）にあり、v0.1 の仕様は Phase 12 にある。
@@ -138,6 +139,53 @@ peersudo-dev-approver --relay https://relay.example.ts.net approve <request id>
 
 監査ログは `peersudo-broker audit-verify` で署名とハッシュのつながりを検証できる。
 
+## プログラムの実行（v0.2）
+
+```powershell
+peersudo run -- whoami.exe /groups
+peersudo run --cwd C:\tools -- some-tool.exe --flag "two words"
+```
+
+承認されると、要求した本人のまま管理者権限（UAC の昇格トークン）でプログラムを動かし、終わったら出力を表示して、そのプログラムの終了コードで終わる。
+標準入力は閉じている。制限時間は 300 秒で、過ぎると止める。
+実行できるのは `.exe` と `.com` だけ（`.bat`、`.cmd`、PowerShell のスクリプトはまだ受け付けない）。
+
+プログラム名は CLI が PATH から探して（カレントディレクトリは探さない）フルパスにし、ポリシーはそのフルパスで照合する。
+同じ名前でも別のファイルに解決されれば拒否される（Git Bash の PATH では `whoami` が Git の `whoami.exe` になる）。
+Git Bash は `/` で始まる引数をパスに書き換えるので、`MSYS_NO_PATHCONV=1` を付けて呼ぶ。書き換えられた引数は承認画面にそのまま出る。
+
+### 仕組み
+
+- 昇格トークンは、LocalSystem で動く Execution Worker（`PeerSudoWorker` サービス）が、要求したログオンの UAC 分割トークンの片割れ（linked token）から取り出す。
+  broker は呼び出し元のトークンを識別レベルで持っておき、承認後に worker へ渡す。
+- broker は要求を作るときに、実行ファイルの最終的なパスと SHA-256、コマンドライン、作業フォルダを確定して署名する。承認画面にはこれがそのまま出る。
+- worker は実行の直前に、実行ファイルを書き込みと削除を拒否して開いたまま、パスとハッシュを照合し、一時停止で作ったプロセスのイメージのパスも照合してから動かす。どれかが違えば実行しない（`not_executed`）。
+- 出力は CLI にだけ返し、Relay には送らない。
+
+### 準備（管理者の PowerShell）
+
+```powershell
+New-Service -Name PeerSudoWorker -StartupType Automatic -BinaryPathName '"C:\Program Files\PeerSudo\peersudo-broker.exe" worker-service'
+Start-Service PeerSudoWorker
+```
+
+`peersudo.toml` に実行を許すファイルを書き、`revision` を上げて broker を再起動する。
+
+```toml
+[[policy.rules]]
+operation = "windows.process.run"
+executables = ['C:\Windows\System32\whoami.exe']   # "*" なら何でも
+callers = ["S-1-5-21-..."]
+```
+
+### 守れないもの
+
+- 実行ファイルと同じフォルダや PATH から読み込まれる DLL、プログラムが読む設定やスクリプト、子プロセスの中身は固定できない。
+  一般ユーザーが書き換えられるフォルダのプログラムを許すと、承認した後に中身を差し替えられる余地が残るので、`Program Files` や `System32` のように管理者しか書けない場所のものに限るのがよい。
+- `executables = ["*"]` は、承認できる人に管理者権限そのものを渡すのと同じ。
+- 最初から昇格しているシェル（SSH で直接入ったシェルなど）からは使えず、その場合は「昇格先のトークンがない」と断る。
+  そうしたシェルは PeerSudo を通さずに管理者の操作ができるので、AI エージェントなど承認制にしたいものは、昇格していないシェル（ローカルの端末や Herdr の中）で動かす。
+
 ## 承認アプリ
 
 `apps/mobile` は Kotlin Multiplatform で、画面（Compose Multiplatform）、CBOR・COSE、要求の検証、Relay との通信を `shared` の共通コードにまとめた。
@@ -189,8 +237,9 @@ Relay を攻撃者とみなし、改ざん・再送・別のホストや要求�
 `specs/test-vectors/v1.json` は Rust が固定の鍵で作ったメッセージで、承認アプリの共通テストが同じバイト列を作れるかを確かめる。
 Rust 側のテストはファイルと出力を比べるので、プロトコルを変えたらファイルを消して作り直す。
 
-## v0.1 でまだ無いもの
+## まだ無いもの
 
+- 対話的な実行（標準入力、ConPTY）と、`.bat` / `.cmd` / PowerShell スクリプトの実行
 - Docker Compose と Tailscale のデプロイ構成
 - Relay の WebSocket / SSE（今はポーリング）
 - Android Key Attestation（broker は端末の鍵の保護を遠隔で確かめられない）

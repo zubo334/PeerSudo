@@ -17,7 +17,7 @@ pub type Run<'a> = Box<dyn FnOnce(Duration) -> Outcome + 'a>;
 pub trait Executor {
     /// Acquires everything the operation needs without side effects; an error
     /// means nothing ran. The returned closure performs the operation.
-    fn prepare(&self, op: &Operation) -> std::result::Result<Run<'_>, String>;
+    fn prepare(&self, id: &Id, op: &Operation) -> std::result::Result<Run<'_>, String>;
 }
 
 /// Thread-safe front of the broker: the state machine behind one lock, and at
@@ -44,6 +44,10 @@ impl<E: Executor> Service<E> {
         &self.limits
     }
 
+    pub fn executor(&self) -> &E {
+        &self.executor
+    }
+
     pub fn submit(&self, caller: Caller, operation: Operation) -> Result<Submitted> {
         lock(&self.broker).submit(caller, operation)
     }
@@ -58,7 +62,7 @@ impl<E: Executor> Service<E> {
         let prepared = if d.is_late(&self.limits) {
             Err("dispatch deadline passed before execution could start".to_string())
         } else {
-            self.executor.prepare(&d.operation)
+            self.executor.prepare(&d.request_id, &d.operation)
         };
         let run = match prepared {
             Ok(run) => run,
@@ -66,7 +70,7 @@ impl<E: Executor> Service<E> {
         };
         // No side effects unless EXECUTING (and its audit event) is durable.
         lock(&self.broker).begin_execution(&d.request_id)?;
-        let outcome = run(self.limits.execution_timeout);
+        let outcome = run(self.limits.timeout_for(&d.operation));
         lock(&self.broker).finish(&d.request_id, outcome.state, &outcome.detail)
     }
 

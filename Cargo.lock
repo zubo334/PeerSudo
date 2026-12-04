@@ -1445,6 +1445,7 @@ dependencies = [
 name = "peersudo"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "clap",
  "peersudo-core",
  "peersudo-protocol",
@@ -1463,6 +1464,7 @@ dependencies = [
  "peersudo-protocol",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "windows-service",
  "windows-sys 0.61.2",
 ]
@@ -1489,7 +1491,6 @@ dependencies = [
  "minicbor",
  "p256 0.13.2",
  "rand_core 0.6.4",
- "serde",
  "serde_json",
  "sha2 0.10.9",
 ]

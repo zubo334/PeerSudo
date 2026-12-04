@@ -1,30 +1,23 @@
 use std::time::{Duration, Instant};
 
-use peersudo_core::{Executor, Outcome, Run};
-use peersudo_protocol::{Operation, State};
+use peersudo_core::{Outcome, Run};
+use peersudo_protocol::State;
 use windows_service::service::{Service, ServiceAccess, ServiceState};
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
 
-/// Restarts services through the SCM using only the rights the broker's own
+/// Restarts a service through the SCM using only the rights the broker's own
 /// account was granted on that service (spec 11.3); nothing runs as SYSTEM.
-pub struct Scm;
-
-impl Executor for Scm {
-    fn prepare(&self, op: &Operation) -> Result<Run<'_>, String> {
-        if op.kind != Operation::SERVICE_RESTART {
-            return Err(format!("unsupported operation {}", op.kind));
-        }
-        let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-            .map_err(|e| format!("open service manager: {}", os(e)))?;
-        let service = manager
-            .open_service(&op.service_name, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START)
-            .map_err(|e| format!("open service {}: {}", op.service_name, os(e)))?;
-        Ok(Box::new(move |timeout| {
-            // Keep the SCM handle open until the restart is over; nothing documents closing it first as safe.
-            let _manager = manager;
-            restart(&service, Instant::now() + timeout)
-        }))
-    }
+pub fn prepare(service_name: &str) -> Result<Run<'static>, String> {
+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
+        .map_err(|e| format!("open service manager: {}", os(e)))?;
+    let service = manager
+        .open_service(service_name, ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::START)
+        .map_err(|e| format!("open service {service_name}: {}", os(e)))?;
+    Ok(Box::new(move |timeout| {
+        // Keep the SCM handle open until the restart is over; nothing documents closing it first as safe.
+        let _manager = manager;
+        restart(&service, Instant::now() + timeout)
+    }))
 }
 
 /// windows-service only says "IO error in winapi call"; the OS reason is its source.

@@ -397,7 +397,7 @@ impl Broker {
             return Err(Error::Denied("too many pending requests"));
         }
         let issued_at = now_unix();
-        let summary = format!("{} {}", operation.kind, operation.service_name);
+        let summary = operation.to_string();
         let request = ApprovalRequest {
             version: VERSION,
             kind: ApprovalRequest::TYPE.into(),
@@ -407,8 +407,8 @@ impl Broker {
             broker_epoch: me.epoch,
             request_id: proto::random_id(),
             caller,
+            execution_identity: operation.execution_identity().into(),
             operation,
-            execution_identity: "delegated_service_account".into(),
             policy_revision: self.policy.revision,
             trust_revision: trust_revision(&tx)?,
             issued_at,

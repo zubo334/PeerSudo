@@ -1,12 +1,17 @@
-//! peersudo-broker: verifies signed approvals and runs the approved capability.
+//! peersudo-broker: verifies signed approvals and runs what was approved. The
+//! same binary is the SYSTEM Execution Worker (`worker-service`).
 
 #[cfg(not(windows))]
 compile_error!("peersudo-broker runs on Windows only");
 
+mod exec;
 mod pipe;
+mod plan;
 mod scm;
 mod winservice;
+mod worker;
 
+use std::os::windows::io::OwnedHandle;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -17,15 +22,16 @@ use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Parser, Subcommand};
 use peersudo_core::ipc::{self, ClientRequest, OutboxEntry, Reply, TransportRequest};
 use peersudo_core::{Broker, Config, Error, Limits, Service, Store};
-use peersudo_protocol::{self as proto, PrivateKey};
+use peersudo_protocol::{self as proto, Operation, PrivateKey, ProcessRun};
 
+use crate::exec::Exec;
 use crate::pipe::{CLIENT_ACCESS, Pipe};
-use crate::scm::Scm;
 
 pub const SERVICE_NAME: &str = "PeerSudoBroker";
+const WORKER_SERVICE_NAME: &str = "PeerSudoWorker";
 const POLL: Duration = Duration::from_millis(500);
 
-type Svc = Service<Scm>;
+type Svc = Service<Exec>;
 
 #[derive(Parser)]
 #[command(version, about = "PeerSudo privilege broker")]
@@ -51,6 +57,11 @@ enum Command {
     /// Entry point for the Service Control Manager.
     #[command(hide = true)]
     Service,
+    /// Runs the Execution Worker in this console (it must run as LocalSystem to work).
+    Worker,
+    /// Entry point for the Service Control Manager (PeerSudoWorker, LocalSystem).
+    #[command(hide = true)]
+    WorkerService,
     /// Prints the token an approver pins: deployment, host and broker public key.
     Identity,
     #[command(subcommand)]
@@ -89,7 +100,24 @@ fn main() -> Result<()> {
             eprintln!("broker running; Ctrl+C to stop");
             expire_forever(&svc)
         }
-        Command::Service => winservice::run(dir.to_path_buf()),
+        Command::Service => {
+            let dir = dir.to_path_buf();
+            winservice::run(SERVICE_NAME, dir.join("broker-error.log"), move || {
+                let svc = start(&dir)?;
+                std::thread::spawn(move || expire_forever(&svc));
+                Ok(())
+            })
+        }
+        Command::Worker => {
+            worker::serve()?;
+            eprintln!("execution worker running; Ctrl+C to stop");
+            loop {
+                std::thread::park();
+            }
+        }
+        Command::WorkerService => {
+            winservice::run(WORKER_SERVICE_NAME, dir.join("worker-error.log"), || Ok(worker::serve()?))
+        }
         Command::Identity => identity(dir),
         Command::Approver(cmd) => approver(dir, cmd),
         Command::AuditVerify => {
@@ -222,7 +250,7 @@ fn start(dir: &Path) -> Result<Arc<Svc>> {
         .with_context(|| format!("listen on {} (is transport_sid a valid SID?)", ipc::TRANSPORT_PIPE))?;
 
     let broker = Broker::open(&dir.join("broker.db"), load_key(dir)?, &config, Limits::default())?;
-    let svc = Arc::new(Service::new(broker, Scm));
+    let svc = Arc::new(Service::new(broker, Exec::default()));
     let s = svc.clone();
     requests.serve(move |p| serve_client(&s, p));
     let s = svc.clone();
@@ -246,22 +274,39 @@ fn serve_client(svc: &Svc, mut pipe: Pipe) {
 }
 
 fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
-    let Some(ClientRequest::Submit { operation }) = pipe.recv()? else {
+    let Some(request) = pipe.recv::<ClientRequest>()? else {
         return Ok(());
     };
-    let caller = pipe.caller().context("cannot identify the caller")?;
+    let token = pipe.caller_token().context("cannot identify the caller")?;
+    let caller = pipe::token_caller(&token)?;
+    let operation = match request {
+        ClientRequest::ServiceRestart { service_name } => Operation::service_restart(&service_name),
+        ClientRequest::Run { program, args, cwd } => match run_plan(svc, &token, &program, &args, &cwd) {
+            Ok(op) => op,
+            Err(reason) => return Ok(pipe.send(&Reply::Denied { reason })?),
+        },
+    };
+    let is_run = matches!(operation, Operation::ProcessRun(_));
     let submitted = match svc.submit(caller.clone(), operation) {
         Ok(s) => s,
         Err(Error::Denied(reason)) => return Ok(pipe.send(&Reply::Denied { reason: reason.into() })?),
         Err(e) => return Err(e.into()),
     };
     let id = submitted.request_id;
+    if is_run {
+        svc.executor().hold_token(id, token);
+    }
     let watched = (|| -> Result<()> {
         let expires_in_secs = svc.limits().approval_ttl.as_secs();
         pipe.send(&Reply::Created { request_id: hex::encode(id), expires_in_secs })?;
         let mut last = None;
         loop {
             let (state, detail) = svc.status(&id, &caller.user_sid)?;
+            if state.is_terminal()
+                && let Some(output) = svc.executor().finish(&id)
+            {
+                pipe.send(&output)?;
+            }
             if last != Some(state) {
                 pipe.send(&Reply::State { state: state.as_str().into(), detail })?;
                 last = Some(state);
@@ -279,7 +324,25 @@ fn client_session(svc: &Svc, pipe: &mut Pipe) -> Result<()> {
         // Only a still-pending request is cancelled; one that is executing runs to completion.
         let _ = svc.cancel(&id, &caller.user_sid);
     }
+    svc.executor().finish(&id); // drops a token that was never used (rejected, expired, cancelled)
     watched
+}
+
+/// Turns what the CLI asked for into the plan the approver signs off on: the
+/// worker resolves and hashes the executable and the working directory.
+fn run_plan(svc: &Svc, token: &OwnedHandle, program: &str, args: &[String], cwd: &str) -> Result<Operation, String> {
+    if !pipe::has_linked_elevation(token).map_err(|e| e.to_string())? {
+        return Err("this shell has no separate elevated token to run with: it is already elevated \
+                    (e.g. a plain SSH session) or the account is not an administrator"
+            .into());
+    }
+    let inspected = svc.executor().inspect(program, cwd)?;
+    Ok(Operation::ProcessRun(ProcessRun {
+        command_line: plan::command_line(&inspected.executable, args)?,
+        executable: inspected.executable,
+        executable_digest: inspected.digest,
+        working_directory: inspected.cwd,
+    }))
 }
 
 fn serve_transport(svc: &Arc<Svc>, mut pipe: Pipe) {
