@@ -25,6 +25,7 @@ peersudo invoke -c "Restart-Service sshd"
 | `transport` (`peersudo-transport`) | broker と Relay の間で署名済みメッセージを運ぶ | Untrusted |
 | `relay` (`peersudo-relay`) | メッセージを保存して中継する HTTP サーバー。FCM で承認端末を起こす | Untrusted |
 | `apps/mobile` | 承認アプリ（Kotlin Multiplatform、Android と iOS）。要求を broker の鍵で検証し、生体認証つきの署名で承認・拒否する | Trusted |
+| `approver` (`peersudo-approver`) | PC（Windows）の承認アプリ。昇格して動き、TPM の鍵で署名する。本人確認は Windows Hello | Trusted |
 
 `peersudo-dev-approver` は試験用の承認ツール。
 鍵はただのファイルで本人確認もないので、試験用のホストにしか登録しない。
@@ -139,6 +140,7 @@ QR を読めないときは、`identity` が最後の行に出す文字列を「
 
 続けて「鍵を作る」「登録候補を Relay に送る」の順に進める。
 ホスト側の `candidates` と `approver add` は下の試験用ツールの場合と同じ。
+PC の承認アプリ（`peersudo-approver`）も同じ手順で、QR コードの代わりに `identity` の最後の行を「broker を追加」に貼る。
 
 試験用ツールの場合:
 
@@ -346,6 +348,27 @@ open PeerSudo.xcodeproj
 ビルドの前段で Gradle が `shared` を iOS 用のフレームワークにする。
 シミュレータでは Relay を `http://localhost:8080` で使える（ローカルネットワークだけ平文の HTTP を許している）。
 
+### Windows（PC）
+
+`crates/approver` の `peersudo-approver.exe` は Rust と egui で書いた PC 用の承認アプリで、画面と文言はスマホ版に揃えた。
+エージェントと同じ PC でも使えるように、エージェント（昇格していない同じ利用者のプロセス）からは鍵も設定も触れない作りにした。
+
+- 鍵は TPM の P-256 のマシン鍵（Microsoft Platform Crypto Provider、名前は `PeerSudoApprover`）。取り出せず、使えるのは SYSTEM と Administrators だけ。
+- そのためアプリは常に昇格して動く（マニフェストが `requireAdministrator`）。承認・拒否・登録の前に、Windows Hello（`UserConsentVerifier`）で本人確認する。
+- 署名はスマホと同じ ESP256 なので、broker から見ればスマホと区別がない。
+- 設定と履歴は `C:\ProgramData\PeerSudoApprover\`（SYSTEM と Administrators だけ）に置く。
+- 昇格したプロセスでも、利用者の環境変数は昇格していないエージェントが書き換えられる。そのため、フォルダーの場所は環境変数から決めず、HTTP のプロキシの環境変数も使わない。DLL は System32 とアプリのフォルダーからだけ読む。
+
+exe は `C:\Program Files\PeerSudo\` のような管理者しか書けない場所に置く。利用者が書ける場所に置くと、次に昇格して起動する前にエージェントが差し替えられる。
+
+```powershell
+cargo build --release -p peersudo-approver
+Copy-Item target\release\peersudo-approver.exe 'C:\Program Files\PeerSudo\'   # 管理者のシェルで
+```
+
+Windows Hello の WebAuthn（パスキー）を使わなかったのは、その資格情報がアプリに縛られず、同じ利用者のどのプロセスからでも署名を求められるため。
+Hello の画面には何に署名するかが出ないので、エージェントが自分の要求への署名を紛れ込ませられる。
+
 ## 開発
 
 ```powershell
@@ -364,3 +387,4 @@ Rust 側のテストはファイルと出力を比べるので、プロトコル
 - Relay の WebSocket / SSE（今はポーリング）
 - Android Key Attestation（broker は端末の鍵の保護を遠隔で確かめられない）
 - iOS のプッシュ通知（APNs）
+- PC の承認アプリのバックグラウンド実行と通知（今は開いている間だけ Relay を確認する）

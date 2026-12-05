@@ -523,18 +523,32 @@ pub fn encode<T: Encode<()>>(msg: &T) -> Vec<u8> {
 
 /// Signs a message as a tagged COSE_Sign1 whose protected header carries alg and kid.
 pub fn sign<T: Message>(key: &SigningKey, msg: &T) -> Vec<u8> {
+    let Ok(cose) = sign_with(key.verifying_key(), msg, |bytes| {
+        let signature: Signature = key.sign(bytes);
+        Ok::<_, std::convert::Infallible>(signature.to_bytes().into())
+    });
+    cose
+}
+
+/// Like [`sign`], for a key held elsewhere (a TPM): `signer` gets the Sig_structure
+/// and returns the ESP256 signature r‖s over its SHA-256.
+pub fn sign_with<T: Message, E>(
+    key: &VerifyingKey,
+    msg: &T,
+    signer: impl FnOnce(&[u8]) -> Result<[u8; 64], E>,
+) -> Result<Vec<u8>, E> {
     let payload = encode(msg);
-    let protected = protected_header(&key_id(key.verifying_key()));
-    let signature: Signature = key.sign(&sig_structure(&protected, &payload));
+    let protected = protected_header(&key_id(key));
+    let signature = signer(&sig_structure(&protected, &payload))?;
     let mut e = Encoder::new(Vec::new());
     e.tag(minicbor::data::Tag::new(COSE_SIGN1_TAG))
         .and_then(|e| e.array(4))
         .and_then(|e| e.bytes(&protected))
         .and_then(|e| e.map(0))
         .and_then(|e| e.bytes(&payload))
-        .and_then(|e| e.bytes(&signature.to_bytes()))
+        .and_then(|e| e.bytes(&signature))
         .expect("encoding into a Vec cannot fail");
-    e.into_writer()
+    Ok(e.into_writer())
 }
 
 fn protected_header(kid: &Hash) -> Vec<u8> {
