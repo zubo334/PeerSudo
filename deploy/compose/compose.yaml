@@ -1,6 +1,6 @@
 # The Relay on a tailnet. Tailscale serves it over HTTPS at
 # https://<TS_HOSTNAME>.<tailnet>.ts.net; nothing is published on the host.
-# Copy .env.example to .env and put the FCM service account in secrets/ (see README).
+# Copy .env.example to .env and put the FCM service account and the APNs key in secrets/ (see README).
 name: peersudo
 
 services:
@@ -24,11 +24,19 @@ services:
       dockerfile: deploy/relay.Dockerfile
     # Shares the tailscale container's network: serve reaches 127.0.0.1:8080.
     network_mode: service:tailscale
-    command: ["--listen", "127.0.0.1:8080", "--db", "/data/relay.sqlite", "--fcm-service-account", "/run/secrets/fcm"]
+    command:
+      - --listen=127.0.0.1:8080
+      - --db=/data/relay.sqlite
+      - --fcm-service-account=/run/secrets/fcm
+      - --apns-key=/run/secrets/apns
+      - --apns-key-id=${APNS_KEY_ID}
+      - --apns-team-id=${APNS_TEAM_ID}
+      - --apns-topic=${APNS_TOPIC}
     volumes:
       - relay-data:/data
     secrets:
       - fcm
+      - apns
     depends_on:
       - tailscale
     restart: unless-stopped
@@ -36,6 +44,8 @@ services:
 secrets:
   fcm:
     file: ./secrets/firebase-service-account.json
+  apns:
+    file: ./secrets/apns.p8
 
 volumes:
   tailscale-state:

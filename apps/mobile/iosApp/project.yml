@@ -15,6 +15,11 @@ targets:
         buildPhase: resources
     # A shared scheme, which `xcodebuild archive` needs.
     scheme: {}
+    # TestFlight and App Store builds use the production APNs; the profile must allow it.
+    entitlements:
+      path: Generated/PeerSudo.entitlements
+      properties:
+        aps-environment: production
     info:
       path: Generated/Info.plist
       properties:

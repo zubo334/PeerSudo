@@ -3,6 +3,7 @@
 //! signatures; it only parses enough to route. Access control is left to the
 //! network in front of it (Tailscale Serve).
 
+mod apns;
 mod fcm;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -34,6 +35,16 @@ struct Args {
     /// Service account key of your Firebase project; without it no push notifications are sent.
     #[arg(long)]
     fcm_service_account: Option<String>,
+    /// APNs auth key (.p8) for the iOS app; without it iPhones get no push notifications.
+    #[arg(long, requires_all = ["apns_key_id", "apns_team_id", "apns_topic"])]
+    apns_key: Option<String>,
+    #[arg(long)]
+    apns_key_id: Option<String>,
+    #[arg(long)]
+    apns_team_id: Option<String>,
+    /// The iOS app's bundle ID.
+    #[arg(long)]
+    apns_topic: Option<String>,
 }
 
 // ponytail: one connection behind a mutex; move to a DB thread if requests ever queue up.
@@ -43,6 +54,7 @@ type Db = Arc<Mutex<Connection>>;
 struct App {
     db: Db,
     fcm: Option<Arc<fcm::Fcm>>,
+    apns: Option<Arc<apns::Apns>>,
     /// `{"kind":…,"request_id":…}` for each new request, decision or receipt, and
     /// `{"kind":"candidate"}` for each new enrollment candidate, to `/v1/events`.
     events: broadcast::Sender<String>,
@@ -244,18 +256,28 @@ async fn forward_events(mut socket: WebSocket, mut rx: broadcast::Receiver<Strin
 /// Stores a new request and wakes the approvers' devices.
 async fn post_request(State(app): State<App>, Json(body): Json<Body>) -> ApiResult<StatusCode> {
     let (status, routing) = store(&app, Kind::Request, None, body)?;
-    if status == StatusCode::CREATED
-        && let Some(fcm) = app.fcm.clone()
-    {
-        let ttl = routing.expires_at.unwrap_or(0).saturating_sub(now_unix());
-        let devices = {
-            let db = lock(&app.db);
-            let mut stmt = db.prepare("SELECT token FROM devices").map_err(internal)?;
-            stmt.query_map([], |r| r.get(0)).map_err(internal)?.collect::<rusqlite::Result<Vec<String>>>().map_err(internal)?
-        };
+    if status != StatusCode::CREATED {
+        return Ok(status);
+    }
+    let ttl = routing.expires_at.unwrap_or(0).saturating_sub(now_unix());
+    let tokens = {
+        let db = lock(&app.db);
+        let mut stmt = db.prepare("SELECT token FROM devices").map_err(internal)?;
+        stmt.query_map([], |r| r.get(0)).map_err(internal)?.collect::<rusqlite::Result<Vec<String>>>().map_err(internal)?
+    };
+    let (iphones, androids): (Vec<String>, Vec<String>) = tokens.into_iter().partition(|t| t.starts_with(apns::TOKEN_PREFIX));
+    if let Some(fcm) = app.fcm.clone() {
         tokio::spawn(async move {
-            if let Err(e) = fcm.notify(devices, ttl).await {
+            if let Err(e) = fcm.notify(androids, ttl).await {
                 eprintln!("fcm: {e:#}");
+            }
+        });
+    }
+    if let Some(apns) = app.apns.clone() {
+        let iphones = iphones.into_iter().map(|t| t[apns::TOKEN_PREFIX.len()..].to_string()).collect();
+        tokio::spawn(async move {
+            if let Err(e) = apns.notify(iphones, ttl).await {
+                eprintln!("apns: {e:#}");
             }
         });
     }
@@ -332,9 +354,16 @@ async fn main() -> anyhow::Result<()> {
     conn.execute_batch(SCHEMA)?;
     let fcm = args.fcm_service_account.as_deref().map(fcm::Fcm::load).transpose()?.map(Arc::new);
     if fcm.is_none() {
-        eprintln!("no --fcm-service-account: approvers will not get push notifications");
+        eprintln!("no --fcm-service-account: Android approvers will not get push notifications");
     }
-    let state = App { db: Arc::new(Mutex::new(conn)), fcm, events: broadcast::channel(64).0 };
+    let apns = match (&args.apns_key, &args.apns_key_id, &args.apns_team_id, &args.apns_topic) {
+        (Some(key), Some(key_id), Some(team_id), Some(topic)) => Some(Arc::new(apns::Apns::load(key, key_id, team_id, topic)?)),
+        _ => {
+            eprintln!("no --apns-key: iPhone approvers will not get push notifications");
+            None
+        }
+    };
+    let state = App { db: Arc::new(Mutex::new(conn)), fcm, apns, events: broadcast::channel(64).0 };
 
     let app = Router::new()
         .route("/v1/health", get(|| async { "ok" }))

@@ -3,6 +3,8 @@ import SwiftUI
 
 @main
 struct PeerSudoApp: App {
+    @UIApplicationDelegateAdaptor(AppDelegate.self) private var appDelegate
+
     var body: some Scene {
         WindowGroup {
             ComposeView().ignoresSafeArea(.keyboard)
@@ -10,10 +12,10 @@ struct PeerSudoApp: App {
     }
 }
 
-/// Hosts the shared Compose UI with this app's Secure Enclave key and QR scanner.
+/// Hosts the shared Compose UI with this app's Secure Enclave key, QR scanner and APNs.
 struct ComposeView: UIViewControllerRepresentable {
     func makeUIViewController(context: Context) -> UIViewController {
-        MainViewControllerKt.MainViewController(keys: SecureEnclaveKeys(), scanner: QrCodeScanner())
+        MainViewControllerKt.MainViewController(keys: SecureEnclaveKeys(), scanner: QrCodeScanner(), push: ApnsPush())
     }
 
     func updateUIViewController(_ uiViewController: UIViewController, context: Context) {}

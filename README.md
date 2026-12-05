@@ -23,7 +23,7 @@ peersudo invoke -c "Restart-Service sshd"
 | `broker-ui` (`peersudo-broker-ui`) | broker に承認端末を登録する画面。昇格して動き、QR で端末とつなぐ | Trusted |
 | `cli` (`peersudo`) | 要求を出して結果を待つ | Untrusted |
 | `transport` (`peersudo-transport`) | broker と Relay の間で署名済みメッセージを運ぶ | Untrusted |
-| `relay` (`peersudo-relay`) | メッセージを保存して中継する HTTP サーバー。FCM で承認端末を起こす | Untrusted |
+| `relay` (`peersudo-relay`) | メッセージを保存して中継する HTTP サーバー。FCM と APNs で承認端末を起こす | Untrusted |
 | `apps/mobile` | 承認アプリ（Kotlin Multiplatform、Android と iOS）。要求を broker の鍵で検証し、生体認証つきの署名で承認・拒否する | Trusted |
 | `approver` (`peersudo-approver`) | PC（Windows）の承認アプリ。昇格して動き、TPM の鍵で署名する。本人確認は Windows Hello | Trusted |
 
@@ -109,6 +109,8 @@ transport と承認アプリは、Relay を決まった間隔で取りにいか�
 
 `--fcm-service-account` は自分の Firebase プロジェクトのサービスアカウント鍵（Firebase コンソールの「プロジェクトの設定 → サービス アカウント → 新しい秘密鍵を生成」）。
 省くとプッシュ通知は送らず、スマホのアプリは開いている間だけ（`/v1/events` で）要求に気づく。
+`--apns-key` は iOS アプリ向けの APNs の認証キー（.p8。Apple Developer の Keys で APNs を有効にして作る）で、`--apns-key-id`（キー ID）、`--apns-team-id`（チーム ID）、`--apns-topic`（アプリの Bundle ID）と一緒に渡す。
+iPhone は `apns:` を付けたトークンを登録し、Relay はそれを本番の APNs（TestFlight と App Store のビルドが使う）に送る。
 通知には要求の中身を入れない（「承認待ちの要求がある」ことだけを伝える）。
 
 #### Docker Compose で立てる
@@ -121,15 +123,16 @@ Tailscale はユーザー空間ネットワークで動くので、TUN デバイ
 
 ```sh
 cd deploy/compose
-cp .env.example .env                    # TS_AUTHKEY に Tailscale の認証キーを入れる
+cp .env.example .env                    # TS_AUTHKEY と APNS_* を入れる
 mkdir secrets
 cp <サービスアカウント鍵>.json secrets/firebase-service-account.json
+cp <APNs の認証キー>.p8 secrets/apns.p8
 docker compose up -d --build
 ```
 
 - 認証キーは最初の起動にだけ使い、そのあとはボリュームに残るノードの状態で動く。tailnet で MagicDNS と HTTPS 証明書を有効にしておく。
-- Relay はコンテナの中で uid 65532 として動く。Linux のホストでは `secrets/firebase-service-account.json` をこの uid が読めるようにする（例: `sudo chown 65532 secrets/firebase-service-account.json`）。
-- プッシュ通知を使わないときは、`compose.yaml` の `--fcm-service-account` の2語と `secrets` を消す。
+- Relay はコンテナの中で uid 65532 として動く。Linux のホストでは `secrets/` の鍵をこの uid が読めるようにする（例: `sudo chown 65532 secrets/*`）。
+- プッシュ通知を使わないときは、`compose.yaml` の `--fcm-service-account` や `--apns-*` の行と、対応する `secrets` を消す。
 - `.env` と `secrets/` は git に入らない。イメージのビルドに渡すのも `Cargo.*` と `crates/` だけ（`.dockerignore`）。
 - Relay の URL が変わるので、`PeerSudoTransport` サービスのコマンドラインの `--relay` と、アプリの設定（`identity --qr --relay` で入れられる）を新しい URL にする。
 
@@ -326,7 +329,7 @@ peersudo invoke --summary "開発用の Windows 機能を有効にし、Hyper-V 
 ## 承認アプリ
 
 `apps/mobile` は Kotlin Multiplatform で、画面（Compose Multiplatform）、CBOR・COSE、要求の検証、Relay との通信を `shared` の共通コードにまとめた。
-OS ごとに書いたのは、署名鍵と生体認証（Android は `shared/src/androidMain`、iOS は `iosApp/Sources`）、QR コードの読み取り（Android は Google Code Scanner でカメラの権限が要らない、iOS は VisionKit）、Android のプッシュ通知（`androidApp`）だけ。
+OS ごとに書いたのは、署名鍵と生体認証（Android は `shared/src/androidMain`、iOS は `iosApp/Sources`）、QR コードの読み取り（Android は Google Code Scanner でカメラの権限が要らない、iOS は VisionKit）、プッシュ通知（Android は `androidApp` の FCM、iOS は `iosApp/Sources` の APNs）だけ。
 署名鍵は P-256 で、使うたびに生体認証が要り、生体情報を登録し直すと無効になる。
 リリースビルドは、ハードウェアで守られない鍵を作らない（デバッグビルドではエミュレータやシミュレータ用に作れ、設定画面に警告が出る）。
 
@@ -366,7 +369,7 @@ keyPassword=...
 ### iOS
 
 鍵は Secure Enclave に作り、Face ID / Touch ID で署名する。
-プッシュ通知はまだ無く、アプリを開いている間だけ（`/v1/events` で）要求に気づく。
+プッシュ通知は APNs で、Relay に `--apns-key` を渡しておく（「3. Relay を立てる」）。App ID で Push Notifications を有効にしてから、プロファイルを作る。
 Mac に Xcode、JDK 17 以上、Android SDK（Gradle の設定に要る）と [XcodeGen](https://github.com/yonaskolb/XcodeGen) を入れて、次のように開く。
 
 ```sh
@@ -377,6 +380,16 @@ open PeerSudo.xcodeproj
 
 ビルドの前段で Gradle が `shared` を iOS 用のフレームワークにする。
 シミュレータでは Relay を `http://localhost:8080` で使える（ローカルネットワークだけ平文の HTTP を許している）。
+
+#### Mac なしでビルドする（GitHub Actions）
+
+`.github/workflows/ios.yml` は macOS のランナーで、共通テストを iOS シミュレータで走らせ、署名なしの IPA を作る（push のたび）。
+手動で `testflight` を有効にして起動すると、署名して TestFlight に上げる。
+
+- 署名は手動で、このアプリ専用の Apple Distribution の証明書と App Store 用のプロファイルを使う。アップロードには Developer ロールの App Store Connect API キーを使う。証明書を作れる権限は CI に置かない。
+- これらは環境 `testflight` の secret（`DIST_P12`、`DIST_P12_PASSWORD`、`PROFILE`、`ASC_KEY`）に置く。この環境は master からしか使えず、使う前に承認が要る。変数 `ASC_KEY_ID`、`ASC_ISSUER_ID`、`APPLE_TEAM_ID` はリポジトリに置く。
+- 署名するジョブでは Gradle も Homebrew も動かさない。Kotlin のフレームワークは鍵のないジョブで作って渡し（静的ライブラリなので、リンクしてもコードは動かない）、XcodeGen は版とハッシュを固定して落とす。
+- 公開リポジトリのログは誰でも読めるので、署名する段の xcodebuild は `-quiet` で動かす（全部出すと証明書の名義が載る）。
 
 ### Windows（PC）
 
@@ -433,4 +446,3 @@ Rust 側のテストはファイルと出力を比べるので、プロトコル
 
 - 対話的な実行（実行中の入力、ConPTY）
 - Android Key Attestation（broker は端末の鍵の保護を遠隔で確かめられない）
-- iOS のプッシュ通知（APNs）
