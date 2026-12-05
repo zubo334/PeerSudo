@@ -11,14 +11,18 @@ mod tray;
 mod win;
 
 use std::collections::{HashMap, HashSet};
+use std::io::ErrorKind;
 use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use eframe::egui::{self, FontFamily, RichText};
 use peersudo_protocol::{self as proto, ApprovalDecision, EnrollmentCandidate, Operation, PublicKey, Verdict};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use tungstenite::Message;
+use tungstenite::stream::MaybeTlsStream;
 
 use peersudo_approver::approval::{self, HistoryEntry, Pending, Pin, Relay, Settings, reveal, summary};
 use peersudo_approver::icon;
@@ -58,6 +62,8 @@ struct App {
     ctx: egui::Context,
     dir: PathBuf,
     state: Arc<Mutex<State>>,
+    /// Tells the relay thread to fetch again (or reconnect, if the URL changed).
+    wake: mpsc::Sender<()>,
     tab: Tab,
     selected: Option<String>,
     key: Option<PublicKey>,
@@ -145,12 +151,14 @@ impl App {
         // Only a default for an editable label: the broker's admin checks the fingerprint, not this.
         let label_input = if settings.label.is_empty() { std::env::var("COMPUTERNAME").unwrap_or_default() } else { settings.label.clone() };
         let state = Arc::new(Mutex::new(State { settings, ..State::default() }));
-        let (poll_state, poll_ctx) = (state.clone(), ctx.clone());
-        std::thread::spawn(move || poll(&poll_state, &poll_ctx));
+        let (wake, woken) = mpsc::channel();
+        let (relay_state, relay_ctx) = (state.clone(), ctx.clone());
+        std::thread::spawn(move || follow_relay(&relay_state, &relay_ctx, &woken));
         App {
             ctx,
             dir,
             state,
+            wake,
             tab: Tab::Requests,
             selected: None,
             key,
@@ -169,6 +177,7 @@ impl App {
             Ok(()) => (done.into(), false),
             Err(e) => (format!("保存できませんでした: {e:#}"), true),
         });
+        let _ = self.wake.send(());
     }
 
     /// Runs `work` off the UI thread, since Windows Hello waits for the user.
@@ -190,7 +199,7 @@ impl App {
     /// Approve and reject are both signed after Windows Hello (spec 12.2).
     fn decide(&mut self, s: &mut State, p: Pending, approve: bool) {
         self.selected = None;
-        let (dir, relay_url) = (self.dir.clone(), s.settings.relay_url.clone());
+        let (dir, relay_url, wake) = (self.dir.clone(), s.settings.relay_url.clone(), self.wake.clone());
         self.spawn(s, move |state| {
             let verb = if approve { "承認" } else { "拒否" };
             let sent = (|| -> Result<()> {
@@ -215,6 +224,7 @@ impl App {
             };
             s.settings.history.insert(0, entry);
             s.settings.history.truncate(HISTORY_LIMIT);
+            let _ = wake.send(());
             match s.settings.save(&dir) {
                 Ok(()) => (format!("{verb}を送りました。"), false),
                 Err(e) => (format!("{verb}を送りましたが、履歴を保存できませんでした: {e:#}"), true),
@@ -284,7 +294,8 @@ impl eframe::App for App {
         let mut s = lock(&state);
         let decided: HashSet<&String> = s.settings.history.iter().map(|h| &h.request_id).collect();
         // The relay lists a request until the broker's receipt lands; do not offer it twice.
-        let visible: Vec<Pending> = s.pending.iter().filter(|p| !decided.contains(&p.request_id)).cloned().collect();
+        let visible: Vec<Pending> =
+            s.pending.iter().filter(|p| !decided.contains(&p.request_id) && seconds_left(p) > 0).cloned().collect();
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (tab, name) in [(Tab::Requests, "要求"), (Tab::History, "履歴"), (Tab::Setup, "設定")] {
@@ -494,61 +505,119 @@ fn history(ui: &mut egui::Ui, s: &State) {
     }
 }
 
-fn poll(state: &Mutex<State>, ctx: &egui::Context) {
-    let mut relay: Option<Relay> = None;
+/// The relay sends a heartbeat every 30 seconds, so this long without a frame means the connection is dead.
+const IDLE: Duration = Duration::from_secs(75);
+/// How often a quiet connection stops reading to look at `wake` and expiries.
+const TICK: Duration = Duration::from_secs(5);
+
+/// Fetches when the relay's `/v1/events` says something changed, on each
+/// (re)connection, on `wake` and when a shown request expires; never on a timer.
+fn follow_relay(state: &Mutex<State>, ctx: &egui::Context, wake: &Receiver<()>) {
     let mut seen = HashSet::new();
+    let mut backoff = Duration::from_secs(1);
     loop {
-        let settings = lock(state).settings.clone();
-        let url = settings.relay_url.trim_end_matches('/');
-        if relay.as_ref().is_none_or(|r| r.base() != url) {
-            relay = Relay::new(url).ok();
-        }
-        let (pending, error) = match &relay {
-            _ if url.is_empty() => (Vec::new(), Some("設定で Relay の URL を入れてください。".to_string())),
-            None => (Vec::new(), Some("Relay の URL が正しくありません。".to_string())),
-            Some(r) => match r.pending() {
-                Ok(list) => (approval::verify_pending(&settings.pins, list), None),
-                Err(e) => (Vec::new(), Some(format!("Relay に接続できません。Tailnet に接続しているか確認してください。\n{e:#}"))),
-            },
+        let url = lock(state).settings.relay_url.trim_end_matches('/').to_string();
+        let started = Instant::now();
+        let (error, status) = if url.is_empty() {
+            ("設定で Relay の URL を入れてください。".to_string(), "Relay が未設定")
+        } else {
+            match session(state, ctx, wake, &url, &mut seen) {
+                Ok(()) => continue,
+                Err(e) => (format!("Relay に接続できません。Tailnet に接続しているか確認してください。\n{e:#}"), "Relay に接続できません"),
+            }
         };
-        notify_new(&pending, error.as_ref(), &settings, &mut seen);
-        let known = lock(state).outcomes.clone();
-        let mut outcomes = HashMap::new();
-        for h in settings.history.iter().take(20).filter(|h| known.get(&h.request_id).is_none_or(|(_, done)| !done)) {
-            let Some(r) = &relay else { break };
-            let pin = settings.pins.iter().find(|p| p.deployment_id == h.deployment_id && p.host_id == h.host_id);
-            let outcome = match pin {
-                None => ("broker が登録されていません".to_string(), true),
-                Some(pin) => match r.receipts(&h.request_id) {
-                    Ok(list) => approval::latest_receipt(pin, list).unwrap_or_else(|| ("結果待ち".into(), false)),
-                    Err(_) => ("結果を取得できません".into(), false),
-                },
-            };
-            outcomes.insert(h.request_id.clone(), outcome);
-        }
         let mut s = lock(state);
-        s.pending = pending;
-        s.relay_error = error;
-        s.outcomes.extend(outcomes);
+        s.pending.clear();
+        s.relay_error = Some(error);
         drop(s);
+        tray::set_status(status, false);
         ctx.request_repaint();
-        std::thread::sleep(Duration::from_secs(3));
+        if started.elapsed() > IDLE {
+            backoff = Duration::from_secs(1);
+        }
+        // Waits out the backoff (with no URL, for the settings), starting over at once when they change.
+        let woken = if url.is_empty() { wake.recv().map_err(|_| RecvTimeoutError::Disconnected) } else { wake.recv_timeout(backoff) };
+        match woken {
+            Ok(()) => backoff = Duration::from_secs(1),
+            Err(RecvTimeoutError::Timeout) => backoff = (backoff * 2).min(Duration::from_secs(30)),
+            Err(RecvTimeoutError::Disconnected) => return,
+        }
     }
 }
 
-/// Updates the tray's status line, and shows one Windows notification per poll
-/// for requests not seen before, whether or not the window is open.
-fn notify_new(pending: &[Pending], error: Option<&String>, settings: &Settings, seen: &mut HashSet<String>) {
+/// One connection. Ok when the relay URL changed; Err when it failed or dropped.
+fn session(state: &Mutex<State>, ctx: &egui::Context, wake: &Receiver<()>, url: &str, seen: &mut HashSet<String>) -> Result<()> {
+    let relay = Relay::new(url)?;
+    let (mut ws, _) = tungstenite::connect(format!("{url}/v1/events").replacen("http", "ws", 1))?;
+    match ws.get_ref() {
+        MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(TICK))?,
+        MaybeTlsStream::NativeTls(s) => s.get_ref().set_read_timeout(Some(TICK))?,
+        _ => {}
+    }
+    // Events sent while disconnected are lost, so fetch everything now.
+    let mut expiry = refresh(state, ctx, &relay, seen)?;
+    let mut heard = Instant::now();
+    loop {
+        let changed = match ws.read() {
+            Ok(message) => {
+                heard = Instant::now();
+                // Anything but the heartbeat names a request that changed.
+                matches!(&message, Message::Text(t) if serde_json::from_str::<serde_json::Value>(t).is_ok_and(|v| v["kind"] != "ping"))
+            }
+            Err(tungstenite::Error::Io(e)) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                if heard.elapsed() > IDLE {
+                    bail!("the relay stopped answering");
+                }
+                let woken = wake.try_iter().count() > 0;
+                if woken && lock(state).settings.relay_url.trim_end_matches('/') != url {
+                    return Ok(());
+                }
+                woken || expiry.is_some_and(|at| now() >= at)
+            }
+            Err(e) => return Err(e.into()),
+        };
+        if changed {
+            expiry = refresh(state, ctx, &relay, seen)?;
+        }
+    }
+}
+
+/// Fetches the pending requests and the receipts the history still waits for.
+/// Returns when the next shown request expires.
+fn refresh(state: &Mutex<State>, ctx: &egui::Context, relay: &Relay, seen: &mut HashSet<String>) -> Result<Option<u64>> {
+    let settings = lock(state).settings.clone();
+    let pending = approval::verify_pending(&settings.pins, relay.pending()?);
     let decided: HashSet<&String> = settings.history.iter().map(|h| &h.request_id).collect();
-    let waiting: Vec<&Pending> = pending.iter().filter(|p| !decided.contains(&p.request_id)).collect();
-    let status = match error {
-        Some(_) if settings.relay_url.is_empty() => "Relay が未設定".to_string(),
-        Some(_) => "Relay に接続できません".to_string(),
-        None => format!("承認待ち {} 件", waiting.len()),
-    };
-    tray::set_status(&status, !waiting.is_empty());
+    let waiting: Vec<&Pending> = pending.iter().filter(|p| !decided.contains(&p.request_id) && seconds_left(p) > 0).collect();
+    tray::set_status(&format!("承認待ち {} 件", waiting.len()), !waiting.is_empty());
+    let expiry = waiting.iter().map(|p| p.request.expires_at).min();
+    notify_new(&waiting, seen);
+    let known = lock(state).outcomes.clone();
+    let mut outcomes = HashMap::new();
+    for h in settings.history.iter().take(20).filter(|h| known.get(&h.request_id).is_none_or(|(_, done)| !done)) {
+        let pin = settings.pins.iter().find(|p| p.deployment_id == h.deployment_id && p.host_id == h.host_id);
+        let outcome = match pin {
+            None => ("broker が登録されていません".to_string(), true),
+            Some(pin) => match relay.receipts(&h.request_id) {
+                Ok(list) => approval::latest_receipt(pin, list).unwrap_or_else(|| ("結果待ち".into(), false)),
+                Err(_) => ("結果を取得できません".into(), false),
+            },
+        };
+        outcomes.insert(h.request_id.clone(), outcome);
+    }
+    let mut s = lock(state);
+    s.pending = pending;
+    s.relay_error = None;
+    s.outcomes.extend(outcomes);
+    drop(s);
+    ctx.request_repaint();
+    Ok(expiry)
+}
+
+/// One Windows notification for the requests not seen before, whether or not the window is open.
+fn notify_new(waiting: &[&Pending], seen: &mut HashSet<String>) {
     let fresh: Vec<String> = waiting
-        .into_iter()
+        .iter()
         .filter(|p| seen.insert(p.request_id.clone()))
         .map(|p| format!("{}: {}", p.pin.host_id, summary(&p.request.operation)))
         .collect();

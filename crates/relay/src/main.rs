@@ -6,10 +6,12 @@
 mod fcm;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{DefaultBodyLimit, FromRef, Path, State};
 use axum::http::StatusCode;
+use axum::response::Response;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::Engine;
@@ -20,6 +22,7 @@ use peersudo_protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use tokio::sync::broadcast;
 
 #[derive(Parser)]
 #[command(version, about = "PeerSudo approval relay")]
@@ -40,6 +43,8 @@ type Db = Arc<Mutex<Connection>>;
 struct App {
     db: Db,
     fcm: Option<Arc<fcm::Fcm>>,
+    /// `{"kind":…,"request_id":…}` for each new request, decision or receipt, to `/v1/events`.
+    events: broadcast::Sender<String>,
 }
 
 impl FromRef<App> for Db {
@@ -167,7 +172,7 @@ fn routing(kind: Kind, bytes: &[u8]) -> Result<Routing, proto::Error> {
 
 /// Duplicate messages are ignored. That saves storage; it is not what stops
 /// replays, the broker's one-time consumption does.
-fn store(db: &Db, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<(StatusCode, Routing)> {
+fn store(app: &App, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<(StatusCode, Routing)> {
     let bytes = B64.decode(body.message.trim()).map_err(bad)?;
     let r = routing(kind, &bytes).map_err(bad)?;
     if let Some(id) = path_id
@@ -175,23 +180,63 @@ fn store(db: &Db, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<(S
     {
         return Err(bad("request id in the path does not match the message"));
     }
-    let inserted = lock(db)
+    let inserted = lock(&app.db)
         .execute(
             "INSERT OR IGNORE INTO messages (digest, kind, request_id, expires_at, terminal, message, received_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![proto::sha256(&bytes), kind.as_str(), r.request_id, r.expires_at, r.terminal, bytes, now_unix()],
         )
         .map_err(internal)?;
+    if inserted == 1
+        && matches!(kind, Kind::Request | Kind::Decision | Kind::Receipt)
+        && let Some(id) = r.request_id
+    {
+        // No subscribers is fine: clients fetch everything when they connect.
+        let _ = app.events.send(serde_json::json!({ "kind": kind.as_str(), "request_id": hex::encode(id) }).to_string());
+    }
     Ok((if inserted == 1 { StatusCode::CREATED } else { StatusCode::OK }, r))
 }
 
-fn stored(db: &Db, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<StatusCode> {
-    store(db, kind, path_id, body).map(|(status, _)| status)
+fn stored(app: &App, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<StatusCode> {
+    store(app, kind, path_id, body).map(|(status, _)| status)
+}
+
+/// Says which request just got a message, and nothing else: subscribers fetch
+/// and verify it over HTTPS as before, so a forged or lost event costs a fetch
+/// or a delay, never an approval. Subscribers fetch everything when they connect.
+async fn events(State(app): State<App>, ws: WebSocketUpgrade) -> Response {
+    let rx = app.events.subscribe();
+    ws.on_upgrade(move |socket| forward_events(socket, rx))
+}
+
+async fn forward_events(mut socket: WebSocket, mut rx: broadcast::Receiver<String>) {
+    // The heartbeat lets clients notice a dead connection. Text, not a WebSocket
+    // ping: some client libraries never show pings to the caller.
+    let period = Duration::from_secs(30);
+    let mut ping = tokio::time::interval_at(tokio::time::Instant::now() + period, period);
+    loop {
+        let out = tokio::select! {
+            event = rx.recv() => match event {
+                Ok(text) => Message::Text(text.into()),
+                // Fell behind: have the subscriber fetch everything again.
+                Err(broadcast::error::RecvError::Lagged(_)) => Message::Text(r#"{"kind":"resync"}"#.into()),
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            _ = ping.tick() => Message::Text(r#"{"kind":"ping"}"#.into()),
+            incoming = socket.recv() => match incoming {
+                Some(Ok(_)) => continue,
+                _ => return,
+            },
+        };
+        if socket.send(out).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Stores a new request and wakes the approvers' devices.
 async fn post_request(State(app): State<App>, Json(body): Json<Body>) -> ApiResult<StatusCode> {
-    let (status, routing) = store(&app.db, Kind::Request, None, body)?;
+    let (status, routing) = store(&app, Kind::Request, None, body)?;
     if status == StatusCode::CREATED
         && let Some(fcm) = app.fcm.clone()
     {
@@ -282,16 +327,17 @@ async fn main() -> anyhow::Result<()> {
     if fcm.is_none() {
         eprintln!("no --fcm-service-account: approvers will not get push notifications");
     }
-    let state = App { db: Arc::new(Mutex::new(conn)), fcm };
+    let state = App { db: Arc::new(Mutex::new(conn)), fcm, events: broadcast::channel(64).0 };
 
     let app = Router::new()
         .route("/v1/health", get(|| async { "ok" }))
+        .route("/v1/events", get(events))
         .route("/v1/requests", post(post_request).get(pending_requests))
         .route("/v1/requests/{id}", get(one_request))
         .route(
             "/v1/requests/{id}/decisions",
-            post(|State(db): State<Db>, Path(id): Path<String>, Json(b): Json<Body>| async move {
-                stored(&db, Kind::Decision, Some(&id), b)
+            post(|State(app): State<App>, Path(id): Path<String>, Json(b): Json<Body>| async move {
+                stored(&app, Kind::Decision, Some(&id), b)
             })
             .get(|State(db): State<Db>, Path(id): Path<String>| async move {
                 list(&db, Kind::Decision, Some(parse_id(&id)?))
@@ -299,8 +345,8 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/v1/requests/{id}/receipts",
-            post(|State(db): State<Db>, Path(id): Path<String>, Json(b): Json<Body>| async move {
-                stored(&db, Kind::Receipt, Some(&id), b)
+            post(|State(app): State<App>, Path(id): Path<String>, Json(b): Json<Body>| async move {
+                stored(&app, Kind::Receipt, Some(&id), b)
             })
             .get(|State(db): State<Db>, Path(id): Path<String>| async move {
                 list(&db, Kind::Receipt, Some(parse_id(&id)?))
@@ -308,11 +354,11 @@ async fn main() -> anyhow::Result<()> {
         )
         .route(
             "/v1/audit/events",
-            post(|State(db): State<Db>, Json(b): Json<Body>| async move { stored(&db, Kind::Audit, None, b) }),
+            post(|State(app): State<App>, Json(b): Json<Body>| async move { stored(&app, Kind::Audit, None, b) }),
         )
         .route(
             "/v1/enrollment/candidates",
-            post(|State(db): State<Db>, Json(b): Json<Body>| async move { stored(&db, Kind::Candidate, None, b) })
+            post(|State(app): State<App>, Json(b): Json<Body>| async move { stored(&app, Kind::Candidate, None, b) })
                 .get(|State(db): State<Db>| async move { list(&db, Kind::Candidate, None) }),
         )
         .route("/v1/devices/{id}/notification", axum::routing::put(put_device))

@@ -198,10 +198,6 @@ impl Relay {
         Ok(Relay { http, base: base.trim_end_matches('/').to_string() })
     }
 
-    pub fn base(&self) -> &str {
-        &self.base
-    }
-
     pub fn pending(&self) -> Result<Vec<(String, Vec<u8>)>> {
         let list: Requests = self.http.get(format!("{}/v1/requests", self.base)).send()?.error_for_status()?.json()?;
         Ok(list.requests.into_iter().filter_map(|e| Some((e.request_id, B64.decode(e.message).ok()?))).collect())

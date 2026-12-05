@@ -30,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
@@ -42,12 +43,15 @@ import androidx.compose.ui.unit.dp
 import kotlin.time.Clock
 import kotlin.time.ExperimentalTime
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.takeWhile
 import kotlinx.coroutines.launch
 
 private fun nowSeconds() = Clock.System.now().epochSeconds
 
+/** [resumed] changes each time the app returns to the foreground, so the screens reconnect and fetch again. */
 @Composable
-fun App(keys: ApproverKeys, push: Push?, scanner: QrScanner?, deviceName: String) {
+fun App(keys: ApproverKeys, push: Push?, scanner: QrScanner?, deviceName: String, resumed: Int = 0) {
     val settings = remember { AppSettings() }
     val snackbar = remember { SnackbarHostState() }
     val scope = rememberCoroutineScope()
@@ -68,8 +72,8 @@ fun App(keys: ApproverKeys, push: Push?, scanner: QrScanner?, deviceName: String
         ) { padding ->
             Column(Modifier.padding(padding).padding(16.dp)) {
                 when (tab) {
-                    0 -> RequestsScreen(keys, settings, say)
-                    1 -> HistoryScreen(settings)
+                    0 -> RequestsScreen(keys, settings, say, resumed)
+                    1 -> HistoryScreen(settings, resumed)
                     else -> SetupScreen(keys, push, scanner, settings, pushEnabled, deviceName, say)
                 }
             }
@@ -78,34 +82,49 @@ fun App(keys: ApproverKeys, push: Push?, scanner: QrScanner?, deviceName: String
 }
 
 @Composable
-private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (String) -> Unit) {
+private fun RequestsScreen(keys: ApproverKeys, settings: AppSettings, say: (String) -> Unit, resumed: Int) {
     var pending by remember { mutableStateOf(emptyList<Pending>()) }
     var error by remember { mutableStateOf<String?>(null) }
     var selected by remember { mutableStateOf<Pending?>(null) }
+    var now by remember { mutableLongStateOf(nowSeconds()) }
     val scope = rememberCoroutineScope()
-    // ponytail: polls every 3 s while this screen is shown; push covers the app being closed.
+    // Only the countdowns tick; nothing is fetched on a timer.
     LaunchedEffect(Unit) {
         while (true) {
-            val relay = settings.relayUrl
-            if (relay.isEmpty()) {
-                error = "設定で Relay の URL を入れてください。"
-            } else {
-                runCatching { verifyPending(settings.pins, Relay(relay).pendingRequests()) }
-                    .onSuccess { list ->
-                        // The relay lists a request until the broker's receipt lands; do not offer it twice.
-                        val decided = settings.history.map { it.requestId }.toSet()
-                        pending = list.filterNot { it.requestId in decided }
-                        error = null
-                    }
-                    .onFailure { error = "Relay に接続できません。Tailnet に接続しているか確認してください。\n${it.message}" }
-            }
-            delay(3_000)
+            delay(1_000)
+            now = nowSeconds()
         }
     }
+    // Fetches on relay events, and again when a shown request expires.
+    LaunchedEffect(resumed) {
+        val relay = settings.relayUrl
+        if (relay.isEmpty()) {
+            error = "設定で Relay の URL を入れてください。"
+            return@LaunchedEffect
+        }
+        Relay(relay).changes().collectLatest { change ->
+            when (change) {
+                is RelayChange.Lost -> {
+                    pending = emptyList()
+                    error = "Relay に接続できません。Tailnet に接続しているか確認してください。\n${change.reason}"
+                }
+                RelayChange.Fetch -> while (true) {
+                    runCatching { verifyPending(settings.pins, Relay(relay).pendingRequests()) }
+                        .onSuccess { pending = it; error = null }
+                        .onFailure { error = "Relay から取得できません。\n${it.message}" }
+                    val next = pending.map { it.request.expiresAt }.filter { it > nowSeconds() }.minOrNull() ?: break
+                    delay((next - nowSeconds() + 1) * 1_000)
+                }
+            }
+        }
+    }
+    // The relay lists a request until the broker's receipt lands; do not offer it twice.
+    val decided = settings.history.map { it.requestId }.toSet()
+    val shown = pending.filter { it.requestId !in decided && it.request.expiresAt > now }
     error?.let { Text(it, color = MaterialTheme.colorScheme.error) }
-    if (error == null && pending.isEmpty()) Text("承認待ちの要求はありません。")
+    if (error == null && shown.isEmpty()) Text("承認待ちの要求はありません。")
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(pending, key = { it.requestId }) { p ->
+        items(shown, key = { it.requestId }) { p ->
             Card(onClick = { selected = p }, modifier = Modifier.fillMaxWidth()) {
                 Column(Modifier.padding(12.dp)) {
                     Text(p.request.operation.summary, style = MaterialTheme.typography.titleMedium)
@@ -276,17 +295,21 @@ private suspend fun outcome(settings: AppSettings, h: HistoryEntry): Outcome = r
 }.getOrElse { Outcome("結果を取得できません", final = false) }
 
 @Composable
-private fun HistoryScreen(settings: AppSettings) {
+private fun HistoryScreen(settings: AppSettings, resumed: Int) {
     val history = remember { settings.history }
     var outcomes by remember { mutableStateOf(emptyMap<String, Outcome>()) }
-    // ponytail: polls every 3 s while this screen is shown and a result can still change.
-    LaunchedEffect(Unit) {
-        while (true) {
-            val open = history.filter { outcomes[it.requestId]?.final != true }
-            if (open.isEmpty()) break
-            outcomes = outcomes + open.associate { it.requestId to outcome(settings, it) }
-            delay(3_000)
-        }
+    // Follows relay events until every result is final.
+    LaunchedEffect(resumed) {
+        val relay = settings.relayUrl
+        if (relay.isEmpty() || history.isEmpty()) return@LaunchedEffect
+        Relay(relay).changes()
+            .takeWhile { history.any { outcomes[it.requestId]?.final != true } }
+            .collect { change ->
+                if (change is RelayChange.Fetch) {
+                    val open = history.filter { outcomes[it.requestId]?.final != true }
+                    outcomes = outcomes + open.associate { it.requestId to outcome(settings, it) }
+                }
+            }
     }
     if (history.isEmpty()) Text("まだ承認・拒否した要求はありません。")
     LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {

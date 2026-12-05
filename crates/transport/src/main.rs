@@ -4,6 +4,7 @@
 use std::collections::HashSet;
 use std::fs::File;
 use std::io::BufReader;
+use std::sync::mpsc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
@@ -15,6 +16,7 @@ use peersudo_core::winservice;
 use peersudo_protocol::{self as proto, EnrollmentCandidate};
 use reqwest::blocking::Client;
 use serde::Deserialize;
+use tungstenite::stream::MaybeTlsStream;
 
 #[derive(Parser)]
 #[command(version, about = "PeerSudo transport agent")]
@@ -30,6 +32,7 @@ struct Args {
 enum Command {
     /// Forwards messages until stopped.
     Run {
+        /// How often to check the broker's outbox (a local pipe); decisions come from the relay's events.
         #[arg(long, default_value_t = 2)]
         interval_secs: u64,
     },
@@ -105,19 +108,75 @@ fn main() -> Result<()> {
     }
 }
 
+/// Uploads the broker's outbox every `interval` (a local pipe, no network), and
+/// fetches decisions only when the relay's event stream says one arrived.
 fn forward_forever(relay: &Relay, interval: Duration) -> ! {
+    let (wake, woken) = mpsc::channel();
+    let base = relay.base.clone();
+    std::thread::spawn(move || follow_events(&base, &wake));
     let mut delivered = HashSet::new();
+    let mut fetch = false;
     loop {
-        if let Err(e) = cycle(relay, &mut delivered) {
+        if let Err(e) = upload(relay) {
             eprintln!("transport: {e:#}");
         }
-        std::thread::sleep(interval);
+        if fetch {
+            // A failure leaves `fetch` set, so the next round retries.
+            match deliver(relay, &mut delivered) {
+                Ok(()) => fetch = false,
+                Err(e) => eprintln!("transport: {e:#}"),
+            }
+        }
+        if woken.recv_timeout(interval).is_ok() {
+            while woken.try_recv().is_ok() {}
+            fetch = true;
+        }
     }
 }
 
-/// Uploads the broker's outbox, then hands it every new decision for its
-/// pending requests.
-fn cycle(relay: &Relay, delivered: &mut HashSet<String>) -> Result<()> {
+/// The relay sends a heartbeat every 30 seconds, so this long without a frame means the connection is dead.
+const IDLE: Duration = Duration::from_secs(75);
+
+/// Whether an event-stream frame says something changed (not the heartbeat).
+fn is_change(message: &tungstenite::Message) -> bool {
+    matches!(message, tungstenite::Message::Text(t) if serde_json::from_str::<serde_json::Value>(t).is_ok_and(|v| v["kind"] != "ping"))
+}
+
+/// Wakes `wake` on every event from the relay's `/v1/events` and on each
+/// connection, since events sent while disconnected are lost. Reconnects with backoff.
+fn follow_events(base: &str, wake: &mpsc::Sender<()>) -> ! {
+    let url = format!("{}/v1/events", base.replacen("http", "ws", 1));
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let started = std::time::Instant::now();
+        if let Err(e) = listen(&url, wake) {
+            eprintln!("transport: events: {e:#}");
+        }
+        if started.elapsed() > IDLE {
+            backoff = Duration::from_secs(1);
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(Duration::from_secs(30));
+    }
+}
+
+fn listen(url: &str, wake: &mpsc::Sender<()>) -> Result<()> {
+    let (mut ws, _) = tungstenite::connect(url)?;
+    match ws.get_ref() {
+        MaybeTlsStream::Plain(s) => s.set_read_timeout(Some(IDLE))?,
+        MaybeTlsStream::NativeTls(s) => s.get_ref().set_read_timeout(Some(IDLE))?,
+        _ => {}
+    }
+    let _ = wake.send(());
+    loop {
+        if is_change(&ws.read()?) {
+            let _ = wake.send(());
+        }
+    }
+}
+
+/// Hands the relay the broker's outbox, in order.
+fn upload(relay: &Relay) -> Result<()> {
     let mut broker = Broker::connect()?;
     let Reply::Outbox { items } = broker.call(&TransportRequest::Outbox)? else { bail!("unexpected outbox reply") };
     let mut sent = Vec::new();
@@ -135,7 +194,12 @@ fn cycle(relay: &Relay, delivered: &mut HashSet<String>) -> Result<()> {
     if !sent.is_empty() && !matches!(broker.call(&TransportRequest::Ack { ids: sent })?, Reply::Ok) {
         bail!("broker refused the outbox ack");
     }
+    Ok(())
+}
 
+/// Hands the broker every new decision for its pending requests.
+fn deliver(relay: &Relay, delivered: &mut HashSet<String>) -> Result<()> {
+    let mut broker = Broker::connect()?;
     let Reply::Pending { request_ids } = broker.call(&TransportRequest::Pending)? else { bail!("unexpected pending reply") };
     for id in request_ids {
         let decisions: Messages = relay.get(&format!("/v1/requests/{id}/decisions"))?;

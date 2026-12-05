@@ -99,8 +99,15 @@ tailscale serve --bg 8080          # https://<machine>.<tailnet>.ts.net で公�
 
 Relay は認証をしないので、Tailscale の ACL や Grants で接続できる端末を絞る。
 
+transport と承認アプリは、Relay を決まった間隔で取りにいかない。
+`/v1/events`（WebSocket）が、新しい要求・承認・受領書が届くたびに `{"kind":"request","request_id":"…"}` のように「どの要求に何が来たか」だけを流し、受け取った側はそこで中身を HTTPS で取って、これまでどおり署名を確かめる。
+- Relay が偽の知らせを流しても、余計な取得が1回起きるだけ。
+- つながったとき（つなぎ直したときも）に全部を取り直すので、切れている間の知らせは失われてもよい。
+- 30 秒ごとに `{"kind":"ping"}` を流し、75 秒何も来なければ切れたとみなしてつなぎ直す（1 秒から倍にして 30 秒まで）。
+- Tailscale Serve はそのまま WebSocket を通す。
+
 `--fcm-service-account` は自分の Firebase プロジェクトのサービスアカウント鍵（Firebase コンソールの「プロジェクトの設定 → サービス アカウント → 新しい秘密鍵を生成」）。
-省くとプッシュ通知は送らず、アプリは開いている間だけ Relay を確認する。
+省くとプッシュ通知は送らず、スマホのアプリは開いている間だけ（`/v1/events` で）要求に気づく。
 通知には要求の中身を入れない（「承認待ちの要求がある」ことだけを伝える）。
 
 #### Docker Compose で立てる
@@ -336,7 +343,7 @@ keyPassword=...
 ### iOS
 
 鍵は Secure Enclave に作り、Face ID / Touch ID で署名する。
-プッシュ通知はまだ無く、アプリを開いている間だけ Relay を確認する。
+プッシュ通知はまだ無く、アプリを開いている間だけ（`/v1/events` で）要求に気づく。
 Mac に Xcode、JDK 17 以上、Android SDK（Gradle の設定に要る）と [XcodeGen](https://github.com/yonaskolb/XcodeGen) を入れて、次のように開く。
 
 ```sh
@@ -402,6 +409,5 @@ Rust 側のテストはファイルと出力を比べるので、プロトコル
 ## まだ無いもの
 
 - 対話的な実行（実行中の入力、ConPTY）
-- Relay の WebSocket / SSE（今はポーリング）
 - Android Key Attestation（broker は端末の鍵の保護を遠隔で確かめられない）
 - iOS のプッシュ通知（APNs）
