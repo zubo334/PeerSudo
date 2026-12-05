@@ -113,6 +113,15 @@ pub struct Approver {
     pub revoked: bool,
 }
 
+/// How the administrator knows an enrollment candidate is the device in hand.
+/// The relay carries candidates, so without this it could slip in its own key.
+pub enum Vouch<'a> {
+    /// At least 32 hex digits of the key id, read off the device.
+    Fingerprint(&'a str),
+    /// The one-time secret of the pairing QR the device scanned off the broker's screen.
+    Pairing(&'a [u8]),
+}
+
 /// The broker database plus a signing identity. Admin tools open a `Store`
 /// directly so they never run startup recovery against a live broker.
 pub struct Store {
@@ -139,14 +148,23 @@ impl Store {
         Ok(Store { db, me })
     }
 
-    /// Enrolls an approver after checking its proof of possession and that the
-    /// key matches the fingerprint the administrator read off the device.
-    pub fn enroll(&mut self, candidate: &[u8], fingerprint: &str) -> Result<Hash> {
+    /// Enrolls an approver after checking its proof of possession and that it
+    /// came from the device the administrator has in hand (`vouch`).
+    pub fn enroll(&mut self, candidate: &[u8], vouch: Vouch) -> Result<Hash> {
         let (candidate, key) = EnrollmentCandidate::open(candidate)?;
         let key_id = proto::key_id(&key);
-        let fingerprint = fingerprint.to_ascii_lowercase();
-        if fingerprint.len() < 32 || !hex::encode(key_id).starts_with(&fingerprint) {
-            return Err(Error::Denied("fingerprint must be at least 32 hex digits of the candidate key id"));
+        match vouch {
+            Vouch::Fingerprint(fingerprint) => {
+                let fingerprint = fingerprint.to_ascii_lowercase();
+                if fingerprint.len() < 32 || !hex::encode(key_id).starts_with(&fingerprint) {
+                    return Err(Error::Denied("fingerprint must be at least 32 hex digits of the candidate key id"));
+                }
+            }
+            Vouch::Pairing(secret) => {
+                if !candidate.proves_pairing(secret) {
+                    return Err(Error::Denied("the candidate does not carry this pairing QR's proof"));
+                }
+            }
         }
         let tx = self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute(

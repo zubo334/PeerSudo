@@ -20,6 +20,7 @@ peersudo invoke -c "Restart-Service sshd"
 | `protocol` | CBOR メッセージと COSE_Sign1 (ESP256) | — |
 | `core` | ポリシー、状態機械（SQLite）、署名付きハッシュチェーンの監査ログ、IPC 型 | — |
 | `broker` (`peersudo-broker`) | 承認を検証して操作を実行する Windows サービス。サービスの再起動は自分で、プログラムとスクリプトは同じ exe の Execution Worker（SYSTEM）が行う | Trusted |
+| `broker-ui` (`peersudo-broker-ui`) | broker に承認端末を登録する画面。昇格して動き、QR で端末とつなぐ | Trusted |
 | `cli` (`peersudo`) | 要求を出して結果を待つ | Untrusted |
 | `transport` (`peersudo-transport`) | broker と Relay の間で署名済みメッセージを運ぶ | Untrusted |
 | `relay` (`peersudo-relay`) | メッセージを保存して中継する HTTP サーバー。FCM で承認端末を起こす | Untrusted |
@@ -100,6 +101,7 @@ Relay は認証をしないので、Tailscale の ACL や Grants で接続でき
 
 transport と承認アプリは、Relay を決まった間隔で取りにいかない。
 `/v1/events`（WebSocket）が、新しい要求・承認・受領書が届くたびに `{"kind":"request","request_id":"…"}` のように「どの要求に何が来たか」だけを流し、受け取った側はそこで中身を HTTPS で取って、これまでどおり署名を確かめる。
+登録候補が届いたときは `{"kind":"candidate"}` を流す。
 - Relay が偽の知らせを流しても、余計な取得が1回起きるだけ。
 - つながったとき（つなぎ直したときも）に全部を取り直すので、切れている間の知らせは失われてもよい。
 - 30 秒ごとに `{"kind":"ping"}` を流し、75 秒何も来なければ切れたとみなしてつなぎ直す（1 秒から倍にして 30 秒まで）。
@@ -133,20 +135,42 @@ docker compose up -d --build
 
 ### 4. 承認端末を登録する
 
-アプリでは、まずホストの管理者の端末で broker の QR コードを出し、「設定」タブの「QR コードを読み取る」で読む。
+先に `C:\ProgramData\PeerSudo\peersudo.toml` へ Relay の URL を書いておく（登録の QR に入れる）。
 
-```powershell
-peersudo-broker identity --qr --relay https://relay.example.ts.net
+```toml
+relay = "https://relay.example.ts.net"
 ```
 
-これで broker の公開鍵が固定され、アプリに Relay の URL がまだなければそれも入る。
+broker のホストで `peersudo-broker-ui.exe` を開き（UAC の確認が出る）、スマホのアプリの「設定」タブの「QR コードを読み取る」で、画面の QR を読む。
+アプリは broker の公開鍵を固定し、鍵がなければ作り、生体認証のあとに登録候補を Relay へ送る。
+PC の画面に端末名が出たら「登録」を押す。
+登録済みの端末の一覧と取り消しも、同じ画面にある。
+
+QR には broker の公開鍵と Relay の URL のほかに、使い捨ての合言葉が入る。
+アプリは合言葉を鍵にして公開鍵の HMAC を取り、登録候補に付ける。`peersudo-broker-ui` は合言葉の合う候補だけを出す。
+Relay は合言葉を知らないので、自分の鍵の候補を紛れ込ませられない。
+合言葉は1台登録するたびに作り直す。
+
+エージェント（昇格していない同じ利用者のプロセス）から守るため、次のようにしてある。
+
+- `peersudo-broker-ui` は常に昇格して動く（マニフェストが `requireAdministrator`）ので、エージェントはボタンを押せない。
+- ウィンドウは画面キャプチャから外してある（`SetWindowDisplayAffinity` の `WDA_EXCLUDEFROMCAPTURE`）ので、エージェントは QR を読めない。外せなかったときは QR を出さない。
+- それでも同じ QR から2台以上の鍵が届いたら、合言葉が漏れたとみなして登録させない。
+
+#### QR を使わずに登録する
+
+PC の承認アプリ（`peersudo-approver`）や、QR を読めない端末は、fingerprint を照らして登録する。
+まず broker の公開鍵を固定する。アプリなら、`identity` が出す QR を「QR コードを読み取る」で読むか、最後の行を「broker を追加」に貼る。
+
+```powershell
+peersudo-broker identity --qr
+```
+
 QR コードは Relay を通らないので、Relay が書き換えることはできない。
 読み取ったあとにアプリが出す fingerprint の先頭は、`identity` が出す `broker key fingerprint` の先頭と同じになる。
-QR を読めないときは、`identity` が最後の行に出す文字列を「broker を追加」に貼る（QR の中身と同じもの）。
 
 続けて「鍵を作る」「登録候補を Relay に送る」の順に進める。
 ホスト側の `candidates` と `approver add` は下の試験用ツールの場合と同じ。
-PC の承認アプリ（`peersudo-approver`）も同じ手順で、QR コードの代わりに `identity` の最後の行を「broker を追加」に貼る。
 
 試験用ツールの場合:
 

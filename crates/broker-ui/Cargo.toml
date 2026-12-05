@@ -1,0 +1,28 @@
+[package]
+name = "peersudo-broker-ui"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+
+# The binary needs elevation (build.rs), so its test harness would too: tests live in the library.
+[[bin]]
+name = "peersudo-broker-ui"
+path = "src/main.rs"
+test = false
+
+[dependencies]
+anyhow.workspace = true
+base64.workspace = true
+eframe = "0.33"
+hex.workspace = true
+peersudo-core.workspace = true
+peersudo-protocol.workspace = true
+qrcode = { version = "0.15", default-features = false }
+raw-window-handle = "0.6"
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tungstenite.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

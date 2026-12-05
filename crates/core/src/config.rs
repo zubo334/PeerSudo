@@ -12,6 +12,9 @@ pub struct Config {
     pub host_id: String,
     /// SID of the account running `peersudo-transport`, the only non-admin allowed on the transport pipe.
     pub transport_sid: String,
+    /// The Relay URL put in pairing QR codes; the broker itself never talks to the relay.
+    #[serde(default)]
+    pub relay: Option<String>,
     pub policy: Policy,
 }
 

@@ -73,6 +73,13 @@ class ProtocolTest {
     }
 
     @Test
+    fun pairedCandidateEncodingMatchesRust() {
+        val rust = Protocol.parse(bytes("enrollment_candidate_paired"))
+        val ours = unsignedCandidate(bytes("approver_public_key"), "pixel", bytes("pairing_secret"))
+        assertContentEquals(rust.payload, ours.payload)
+    }
+
+    @Test
     fun receiptVerifiesAgainstPin() {
         val receipt = latestReceipt(pin, listOf(bytes("receipt")))!!
         assertEquals("succeeded", receipt.state)

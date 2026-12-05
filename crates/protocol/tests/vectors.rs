@@ -8,6 +8,7 @@ use peersudo_protocol::{
 };
 
 const SCRIPT: &str = r"C:\Windows\SystemTemp\PeerSudo\02020202020202020202020202020202\script.ps1";
+const PAIRING_SECRET: [u8; 16] = [0x5a; 16];
 
 fn key(seed: &str) -> PrivateKey {
     PrivateKey::from_slice(&proto::sha256(seed.as_bytes())).unwrap()
@@ -56,6 +57,7 @@ fn vectors() -> serde_json::Value {
         detail: Some("running".into()),
     };
     let candidate = EnrollmentCandidate::new(approver.verifying_key(), "pixel");
+    let paired = EnrollmentCandidate::paired(approver.verifying_key(), "pixel", &PAIRING_SECRET);
     let run_request = ApprovalRequest {
         request_id: [0x02; 16],
         operation: Operation::ProcessRun(ProcessRun {
@@ -93,6 +95,8 @@ fn vectors() -> serde_json::Value {
         "decision_reject": hex::encode(decision(Verdict::Reject)),
         "receipt": hex::encode(proto::sign(&broker, &receipt)),
         "enrollment_candidate": hex::encode(proto::sign(&approver, &candidate)),
+        "pairing_secret": hex::encode(PAIRING_SECRET),
+        "enrollment_candidate_paired": hex::encode(proto::sign(&approver, &paired)),
         "run_request": hex::encode(&run_cose),
         "run_request_digest": hex::encode(run_digest),
         "run_decision_approve": hex::encode(&run_approve),
@@ -123,7 +127,10 @@ fn vectors_verify() {
     let (d, _) = proto::open::<ApprovalDecision>(&bytes("decision_approve"), &approver).unwrap();
     assert_eq!(d.verdict, Verdict::Approve);
     proto::open::<BrokerReceipt>(&bytes("receipt"), &broker).unwrap();
-    EnrollmentCandidate::open(&bytes("enrollment_candidate")).unwrap();
+    let (plain, _) = EnrollmentCandidate::open(&bytes("enrollment_candidate")).unwrap();
+    let (paired, _) = EnrollmentCandidate::open(&bytes("enrollment_candidate_paired")).unwrap();
+    assert!(paired.proves_pairing(&PAIRING_SECRET) && !paired.proves_pairing(&[0x5b; 16]));
+    assert!(!plain.proves_pairing(&PAIRING_SECRET));
     let (run, run_digest) = proto::open::<ApprovalRequest>(&bytes("run_request"), &broker).unwrap();
     assert_eq!(run_digest.to_vec(), bytes("run_request_digest"));
     let Operation::ProcessRun(r) = &run.operation else { panic!("not a run") };

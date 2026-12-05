@@ -26,13 +26,17 @@ class Pin(
             json.decodeFromString<Pin>(Base64.decode(token.trim()).decodeToString()).also { Protocol.checkPublicKey(it.brokerKey) }
 
         /** The Relay URL `peersudo-broker identity --relay` put in the token, if any. */
-        fun relayIn(token: String): String? =
-            json.decodeFromString<RelayHint>(Base64.decode(token.trim()).decodeToString()).relay
+        fun relayIn(token: String): String? = hints(token).relay
+
+        /** The one-time secret of a pairing QR from `peersudo-broker-ui`, if this is one. */
+        fun pairingIn(token: String): ByteArray? = hints(token).pairing?.let { Base64.decode(it) }
+
+        private fun hints(token: String) = json.decodeFromString<TokenHints>(Base64.decode(token.trim()).decodeToString())
     }
 }
 
 @Serializable
-private class RelayHint(val relay: String? = null)
+private class TokenHints(val relay: String? = null, val pairing: String? = null)
 
 class Pending(val pin: Pin, val requestId: String, val request: ApprovalRequest, val digest: ByteArray)
 
@@ -64,8 +68,10 @@ fun unsignedDecision(p: Pending, approverPublicKey: ByteArray, approve: Boolean)
     return Unsigned(Protocol.protectedHeader(kid), Protocol.decisionPayload(p.request, p.digest, kid, approve))
 }
 
-fun unsignedCandidate(approverPublicKey: ByteArray, label: String) =
-    Unsigned(Protocol.protectedHeader(Protocol.keyId(approverPublicKey)), Protocol.candidatePayload(approverPublicKey, label))
+fun unsignedCandidate(approverPublicKey: ByteArray, label: String, pairingSecret: ByteArray? = null) = Unsigned(
+    Protocol.protectedHeader(Protocol.keyId(approverPublicKey)),
+    Protocol.candidatePayload(approverPublicKey, label, pairingSecret?.let { Protocol.pairingProof(it, approverPublicKey) }),
+)
 
 /** The latest receipt for a request, if one verifies against the pin. */
 fun latestReceipt(pin: Pin, receipts: List<ByteArray>): BrokerReceipt? = receipts.mapNotNull { cose ->

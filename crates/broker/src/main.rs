@@ -21,7 +21,7 @@ use base64::Engine;
 use base64::engine::general_purpose::STANDARD as B64;
 use clap::{Parser, Subcommand};
 use peersudo_core::ipc::{self, ClientRequest, OutboxEntry, Reply, TransportRequest};
-use peersudo_core::{Broker, Config, Error, Limits, Service, Store, winservice};
+use peersudo_core::{Broker, Config, Error, Limits, Service, Store, Vouch, winservice};
 use peersudo_protocol::{self as proto, Operation, PrivateKey, ProcessRun, Script};
 
 use crate::exec::Exec;
@@ -64,7 +64,7 @@ enum Command {
     WorkerService,
     /// Prints the token an approver pins: deployment, host and broker public key.
     Identity {
-        /// Also put this Relay URL in the token; the app takes it if it has none yet.
+        /// Also put this Relay URL in the token (default: `relay` in peersudo.toml); the app takes it if it has none yet.
         #[arg(long)]
         relay: Option<String>,
         /// Also show the token as a QR code for the app to scan.
@@ -153,6 +153,8 @@ const CONFIG_TEMPLATE: &str = r#"deployment_id = "{deployment_id}"
 host_id = "{host_id}"
 # The account that runs peersudo-transport; the transport pipe is closed to other users.
 transport_sid = "{sid}"
+# The Relay URL that pairing QR codes (peersudo-broker-ui) and `identity` hand to devices.
+# relay = "https://peersudo-relay.example.ts.net"
 
 [policy]
 # Bump on every rule change, then restart the broker.
@@ -210,7 +212,7 @@ fn identity(dir: &Path, relay: Option<String>, qr: bool) -> Result<()> {
         "host_id": config.host_id,
         "broker_public_key": B64.encode(proto::public_key_bytes(public)),
     });
-    if let Some(relay) = relay {
+    if let Some(relay) = relay.or(config.relay) {
         pin["relay"] = relay.into();
     }
     // Base64 so the token survives shell quoting (Windows PowerShell strips the JSON's quotes).
@@ -251,7 +253,7 @@ fn approver(dir: &Path, cmd: ApproverCommand) -> Result<()> {
     match cmd {
         ApproverCommand::Add { candidate, fingerprint } => {
             let candidate = B64.decode(candidate.trim()).context("candidate is not base64")?;
-            let key_id = store.enroll(&candidate, &fingerprint)?;
+            let key_id = store.enroll(&candidate, Vouch::Fingerprint(&fingerprint))?;
             println!("enrolled {}", hex::encode(key_id));
         }
         ApproverCommand::Revoke { key_id } => {

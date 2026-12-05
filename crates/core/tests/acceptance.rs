@@ -4,7 +4,7 @@
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
-use peersudo_core::{Broker, Config, Error, Executor, Limits, Outcome, Policy, Rule, Run, Service};
+use peersudo_core::{Broker, Config, Error, Executor, Limits, Outcome, Policy, Rule, Run, Service, Vouch};
 use peersudo_protocol::{
     self as proto, ApprovalDecision, ApprovalRequest, BrokerReceipt, Caller, EnrollmentCandidate, Envelope, Operation,
     PrivateKey, State, Verdict,
@@ -51,6 +51,7 @@ fn config() -> Config {
         deployment_id: "home".into(),
         host_id: "pc".into(),
         transport_sid: USER.into(),
+        relay: None,
         policy: Policy {
             revision: 1,
             rules: vec![
@@ -109,7 +110,7 @@ impl Host {
 fn enroll(broker: &mut Broker, key: &PrivateKey) {
     let candidate = proto::sign(key, &EnrollmentCandidate::new(key.verifying_key(), "phone"));
     let fingerprint = hex::encode(proto::key_id(key.verifying_key()));
-    broker.store().enroll(&candidate, &fingerprint).unwrap();
+    broker.store().enroll(&candidate, Vouch::Fingerprint(&fingerprint)).unwrap();
 }
 
 fn decide(approver: &PrivateKey, request: &[u8], verdict: Verdict) -> Vec<u8> {
@@ -438,11 +439,30 @@ fn enrollment_requires_fingerprint_and_proof_of_possession() {
     let candidate = proto::sign(&key, &EnrollmentCandidate::new(key.verifying_key(), "phone"));
     let fingerprint = hex::encode(proto::key_id(key.verifying_key()));
     let other = hex::encode(proto::key_id(proto::generate_key().verifying_key()));
-    assert!(denied(broker.store().enroll(&candidate, &other)));
-    assert!(denied(broker.store().enroll(&candidate, &fingerprint[..16])));
+    assert!(denied(broker.store().enroll(&candidate, Vouch::Fingerprint(&other))));
+    assert!(denied(broker.store().enroll(&candidate, Vouch::Fingerprint(&fingerprint[..16]))));
     let forged = proto::sign(&proto::generate_key(), &EnrollmentCandidate::new(key.verifying_key(), "phone"));
-    assert!(denied(broker.store().enroll(&forged, &fingerprint)));
-    broker.store().enroll(&candidate, &fingerprint[..32]).unwrap();
+    assert!(denied(broker.store().enroll(&forged, Vouch::Fingerprint(&fingerprint))));
+    broker.store().enroll(&candidate, Vouch::Fingerprint(&fingerprint[..32])).unwrap();
+    assert_eq!(broker.store().approvers().unwrap().len(), 1);
+}
+
+/// The relay sees candidates but never the pairing QR, so it cannot make a proof for its own key.
+#[test]
+fn pairing_enrolls_only_candidates_proving_the_qr_secret() {
+    let host = Host::new();
+    let mut broker = host.open(Limits::default());
+    let secret = proto::random_id();
+    let key = proto::generate_key();
+    let candidate = |secret: &[u8]| proto::sign(&key, &EnrollmentCandidate::paired(key.verifying_key(), "phone", secret));
+    let unpaired = proto::sign(&key, &EnrollmentCandidate::new(key.verifying_key(), "phone"));
+    assert!(denied(broker.store().enroll(&unpaired, Vouch::Pairing(&secret))));
+    assert!(denied(broker.store().enroll(&candidate(&proto::random_id()), Vouch::Pairing(&secret))));
+    let mut moved = EnrollmentCandidate::paired(key.verifying_key(), "phone", &secret);
+    let relay_key = proto::generate_key();
+    moved.public_key = proto::public_key_bytes(relay_key.verifying_key());
+    assert!(denied(broker.store().enroll(&proto::sign(&relay_key, &moved), Vouch::Pairing(&secret))));
+    broker.store().enroll(&candidate(&secret), Vouch::Pairing(&secret)).unwrap();
     assert_eq!(broker.store().approvers().unwrap().len(), 1);
 }
 

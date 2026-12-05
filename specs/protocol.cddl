@@ -124,4 +124,6 @@ enrollment-candidate = {   ; self-signed: proves possession of the key it carrie
   1: "enrollment_candidate",
   2: bstr .size 65,        ; SEC1 uncompressed public key; COSE kid must be its key-id
   3: tstr,                 ; label
+  ? 4: hash,               ; pairing proof: HMAC-SHA256(key = the one-time secret in the
+                           ; broker's pairing QR, message = field 2); absent when enrolled by fingerprint
 }

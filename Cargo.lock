@@ -3292,6 +3292,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "peersudo-broker-ui"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64 0.22.1",
+ "eframe",
+ "hex",
+ "peersudo-core",
+ "peersudo-protocol",
+ "qrcode",
+ "raw-window-handle",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tungstenite",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "peersudo-core"
 version = "0.1.0"
 dependencies = [
@@ -3312,6 +3331,7 @@ name = "peersudo-protocol"
 version = "0.1.0"
 dependencies = [
  "hex",
+ "hmac 0.12.1",
  "minicbor",
  "p256 0.13.2",
  "rand_core 0.6.4",

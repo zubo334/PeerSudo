@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/protocol", "crates/core", "crates/broker", "crates/transport", "crates/relay", "crates/cli", "crates/approver"]
+members = ["crates/protocol", "crates/core", "crates/broker", "crates/transport", "crates/relay", "crates/cli", "crates/approver", "crates/broker-ui"]
 resolver = "2"
 
 [workspace.package]
@@ -13,6 +13,7 @@ axum = "0.8"
 base64 = "0.22"
 clap = { version = "4", features = ["derive"] }
 hex = "0.4"
+hmac = "0.12"
 minicbor = { version = "0.26", features = ["std", "derive"] }
 p256 = { version = "0.13", features = ["ecdsa"] }
 rand_core = { version = "0.6", features = ["getrandom"] }

@@ -12,12 +12,15 @@ import androidx.biometric.BiometricManager.Authenticators.BIOMETRIC_STRONG
 import androidx.biometric.BiometricPrompt
 import androidx.core.content.ContextCompat
 import androidx.fragment.app.FragmentActivity
+import androidx.lifecycle.lifecycleScope
+import androidx.lifecycle.withResumed
 import java.security.KeyFactory
 import java.security.KeyPairGenerator
 import java.security.KeyStore
 import java.security.PrivateKey
 import java.security.Signature
 import java.security.spec.ECGenParameterSpec
+import kotlinx.coroutines.launch
 
 /** The Keystore side of the approver key; usable without an activity (e.g. from the push service). */
 object AndroidKeystore {
@@ -119,7 +122,13 @@ class AndroidApproverKeys(private val activity: FragmentActivity) : ApproverKeys
             .setNegativeButtonText("キャンセル")
             .setAllowedAuthenticators(BIOMETRIC_STRONG)
             .build()
-        BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback)
-            .authenticate(info, BiometricPrompt.CryptoObject(signature))
+        // Right after another activity closes (the QR scanner) this one is not resumed yet,
+        // and BiometricPrompt then refuses to start without ever calling back.
+        activity.lifecycleScope.launch {
+            activity.lifecycle.withResumed {
+                BiometricPrompt(activity, ContextCompat.getMainExecutor(activity), callback)
+                    .authenticate(info, BiometricPrompt.CryptoObject(signature))
+            }
+        }
     }
 }

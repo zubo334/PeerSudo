@@ -3,6 +3,7 @@ package dev.peersudo.approver
 import dev.whyoleg.cryptography.CryptographyProvider
 import dev.whyoleg.cryptography.algorithms.EC
 import dev.whyoleg.cryptography.algorithms.ECDSA
+import dev.whyoleg.cryptography.algorithms.HMAC
 import dev.whyoleg.cryptography.algorithms.SHA256
 
 /** PeerSudo protocol v1, matching specs/protocol.cddl and the Rust implementation byte for byte. */
@@ -74,13 +75,20 @@ object Protocol {
             .int(9).int(if (approve) 0 else 1)
             .toByteArray()
 
-    fun candidatePayload(publicKey: ByteArray, label: String): ByteArray =
-        CborWriter().map(4)
+    fun candidatePayload(publicKey: ByteArray, label: String, pairingProof: ByteArray? = null): ByteArray {
+        val w = CborWriter().map(if (pairingProof == null) 4 else 5)
             .int(0).int(VERSION)
             .int(1).text("enrollment_candidate")
             .int(2).bytes(publicKey)
             .int(3).text(label)
-            .toByteArray()
+        if (pairingProof != null) w.int(4).bytes(pairingProof)
+        return w.toByteArray()
+    }
+
+    /** HMAC-SHA256 of the public key under the one-time secret of the broker's pairing QR. */
+    fun pairingProof(secret: ByteArray, publicKey: ByteArray): ByteArray =
+        crypto.get(HMAC).keyDecoder(SHA256).decodeFromByteArrayBlocking(HMAC.Key.Format.RAW, secret)
+            .signatureGenerator().generateSignatureBlocking(publicKey)
 
     /** The payload of a message, after checking its version and type. */
     fun fields(payload: ByteArray, type: String): Map<Long, Any> {

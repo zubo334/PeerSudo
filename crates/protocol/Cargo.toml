@@ -5,6 +5,7 @@ edition.workspace = true
 rust-version.workspace = true
 
 [dependencies]
+hmac.workspace = true
 minicbor.workspace = true
 p256.workspace = true
 rand_core.workspace = true

@@ -43,7 +43,8 @@ type Db = Arc<Mutex<Connection>>;
 struct App {
     db: Db,
     fcm: Option<Arc<fcm::Fcm>>,
-    /// `{"kind":…,"request_id":…}` for each new request, decision or receipt, to `/v1/events`.
+    /// `{"kind":…,"request_id":…}` for each new request, decision or receipt, and
+    /// `{"kind":"candidate"}` for each new enrollment candidate, to `/v1/events`.
     events: broadcast::Sender<String>,
 }
 
@@ -187,12 +188,18 @@ fn store(app: &App, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<
             params![proto::sha256(&bytes), kind.as_str(), r.request_id, r.expires_at, r.terminal, bytes, now_unix()],
         )
         .map_err(internal)?;
-    if inserted == 1
-        && matches!(kind, Kind::Request | Kind::Decision | Kind::Receipt)
-        && let Some(id) = r.request_id
-    {
+    if inserted == 1 {
         // No subscribers is fine: clients fetch everything when they connect.
-        let _ = app.events.send(serde_json::json!({ "kind": kind.as_str(), "request_id": hex::encode(id) }).to_string());
+        match (kind, r.request_id) {
+            (Kind::Request | Kind::Decision | Kind::Receipt, Some(id)) => {
+                let event = serde_json::json!({ "kind": kind.as_str(), "request_id": hex::encode(id) });
+                let _ = app.events.send(event.to_string());
+            }
+            (Kind::Candidate, _) => {
+                let _ = app.events.send(serde_json::json!({ "kind": kind.as_str() }).to_string());
+            }
+            _ => {}
+        }
     }
     Ok((if inserted == 1 { StatusCode::CREATED } else { StatusCode::OK }, r))
 }

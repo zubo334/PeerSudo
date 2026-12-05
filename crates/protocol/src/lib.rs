@@ -5,6 +5,7 @@
 
 use std::fmt;
 
+use hmac::{Hmac, Mac};
 use minicbor::{Decode, Decoder, Encode, Encoder};
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
@@ -493,6 +494,10 @@ pub struct EnrollmentCandidate {
     pub public_key: Vec<u8>,
     #[n(3)]
     pub label: String,
+    /// HMAC-SHA256 of `public_key` under the one-time secret in the broker's
+    /// pairing QR: the device read the broker's screen. The relay never sees the secret.
+    #[cbor(n(4), with = "minicbor::bytes")]
+    pub pairing_proof: Option<Hash>,
 }
 message!(EnrollmentCandidate, "enrollment_candidate");
 
@@ -503,7 +508,20 @@ impl EnrollmentCandidate {
             kind: Self::TYPE.into(),
             public_key: public_key_bytes(key),
             label: label.into(),
+            pairing_proof: None,
         }
+    }
+
+    /// A candidate from a device that scanned the pairing QR carrying `secret`.
+    pub fn paired(key: &VerifyingKey, label: &str, secret: &[u8]) -> Self {
+        let mut candidate = Self::new(key, label);
+        candidate.pairing_proof = Some(pairing_mac(secret, &candidate.public_key).finalize().into_bytes().into());
+        candidate
+    }
+
+    /// Whether the pairing proof was made with `secret`, in constant time.
+    pub fn proves_pairing(&self, secret: &[u8]) -> bool {
+        self.pairing_proof.is_some_and(|proof| pairing_mac(secret, &self.public_key).verify_slice(&proof).is_ok())
     }
 
     /// Parses a candidate and checks its proof of possession.
@@ -515,6 +533,11 @@ impl EnrollmentCandidate {
         env.verify(&key)?;
         Ok((candidate, key))
     }
+}
+
+fn pairing_mac(secret: &[u8], public_key: &[u8]) -> Hmac<Sha256> {
+    let mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes keys of any length");
+    mac.chain_update(public_key)
 }
 
 pub fn encode<T: Encode<()>>(msg: &T) -> Vec<u8> {

@@ -364,7 +364,7 @@ private fun SetupScreen(
             Field("鍵の保管場所", level)
             if (level == "software") Text("ハードウェアで守られていない鍵です。試験以外には使わないでください。", color = MaterialTheme.colorScheme.error)
             OutlinedTextField(label, { label = it }, label = { Text("端末名") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-            Button(onClick = { scope.launch { enroll(keys, settings, label, say) } }) { Text("登録候補を Relay に送る") }
+            Button(onClick = { scope.launch { enroll(keys, settings.relayUrl, label, null, say) } }) { Text("登録候補を Relay に送る") }
             TextButton(onClick = { keys.delete(); hasKey = false }) { Text("鍵を削除する（登録し直しが必要）") }
         }
         HorizontalDivider()
@@ -394,6 +394,14 @@ private fun SetupScreen(
                     }
                     val relayNote = if (hint != null) " Relay も $hint に設定しました。" else ""
                     say("追加しました。broker の fingerprint: ${hexEncode(pin.keyId).take(16)}…$relayNote")
+                    // A pairing QR from peersudo-broker-ui: send the candidate to that broker's Relay right away.
+                    val secret = Pin.pairingIn(text) ?: return@onSuccess
+                    if (!hasKey) {
+                        runCatching { keys.generate() }.onFailure { say("鍵を作れませんでした: ${it.message}"); return@onSuccess }
+                        hasKey = true
+                        push?.refresh()
+                    }
+                    scope.launch { enroll(keys, Pin.relayIn(text) ?: settings.relayUrl, label, secret, say) }
                 }
                 .onFailure { say("読み取れませんでした: ${it.message}") }
         }
@@ -414,12 +422,15 @@ private fun SetupScreen(
     }
 }
 
-private suspend fun enroll(keys: ApproverKeys, settings: AppSettings, label: String, say: (String) -> Unit) {
+private suspend fun enroll(keys: ApproverKeys, relayUrl: String, label: String, pairingSecret: ByteArray?, say: (String) -> Unit) {
     try {
-        val unsigned = unsignedCandidate(keys.publicKey(), label)
+        val unsigned = unsignedCandidate(keys.publicKey(), label, pairingSecret)
         val signature = keys.signWithBiometrics("この端末を登録", "鍵を持っていることを示す署名", unsigned.toSign)
-        Relay(settings.relayUrl).postCandidate(unsigned.seal(signature))
-        say("送りました。ホストで fingerprint を照らして登録してください。")
+        Relay(relayUrl).postCandidate(unsigned.seal(signature))
+        say(
+            if (pairingSecret != null) "送りました。PC の画面に「$label」が出たら、登録を押してください。"
+            else "送りました。ホストで fingerprint を照らして登録してください。",
+        )
     } catch (e: Exception) {
         say("送れませんでした: ${e.message}")
     }
