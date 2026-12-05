@@ -2,3 +2,4 @@
 //! without the binary's requireAdministrator manifest.
 
 pub mod approval;
+pub mod icon;

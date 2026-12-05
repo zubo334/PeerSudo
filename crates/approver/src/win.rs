@@ -3,12 +3,13 @@
 //! unelevated as the same user, so nothing here takes a path or setting from
 //! the user's environment, which that agent can change.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 
 use anyhow::{Context, Result, bail};
 use peersudo_protocol::{self as proto, PublicKey};
-use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, GetLastError, LocalFree};
+use windows_sys::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, LocalFree};
+use windows_sys::Win32::Globalization::{CP_OEMCP, MultiByteToWideChar};
 use windows_sys::Win32::Security::Authorization::{
     ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW, GetNamedSecurityInfoW, SDDL_REVISION_1,
     SE_FILE_OBJECT,
@@ -19,13 +20,19 @@ use windows_sys::Win32::Security::Cryptography::{
     NCryptExportKey, NCryptFinalizeKey, NCryptFreeObject, NCryptOpenKey, NCryptOpenStorageProvider, NCryptSetProperty,
     NCryptSignHash,
 };
-use windows_sys::Win32::Security::{DACL_SECURITY_INFORMATION, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::{
+    DACL_SECURITY_INFORMATION, GetTokenInformation, OWNER_SECURITY_INFORMATION, PSID, SECURITY_ATTRIBUTES, TOKEN_QUERY, TOKEN_USER,
+    TokenUser,
+};
 use windows_sys::Win32::Storage::FileSystem::CreateDirectoryW;
 use windows_sys::Win32::System::Com::CoTaskMemFree;
 use windows_sys::Win32::System::LibraryLoader::{
     LOAD_LIBRARY_SEARCH_APPLICATION_DIR, LOAD_LIBRARY_SEARCH_SYSTEM32, SetDefaultDllDirectories,
 };
-use windows_sys::Win32::UI::Shell::{FOLDERID_Fonts, FOLDERID_ProgramData, SHGetKnownFolderPath};
+use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::UI::Shell::{
+    FOLDERID_Fonts, FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_System, SHGetKnownFolderPath,
+};
 use windows_sys::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
 use windows_sys::core::{GUID, HRESULT};
 
@@ -62,6 +69,93 @@ fn known_folder(id: &GUID) -> Result<PathBuf> {
 
 pub fn fonts_dir() -> Result<PathBuf> {
     known_folder(&FOLDERID_Fonts)
+}
+
+const TASK_NAME: &str = "PeerSudo Approver";
+
+fn schtasks(args: &[&str]) -> Result<std::process::Output> {
+    use std::os::windows::process::CommandExt;
+    let exe = known_folder(&FOLDERID_System)?.join("schtasks.exe");
+    Ok(std::process::Command::new(exe).args(args).creation_flags(CREATE_NO_WINDOW).output()?)
+}
+
+pub fn autostart_registered() -> bool {
+    schtasks(&["/Query", "/TN", TASK_NAME]).is_ok_and(|out| out.status.success())
+}
+
+/// A logon task for this user that starts the approver elevated and hidden.
+/// Only for an exe under Program Files: anywhere the user can write, an agent
+/// could swap the exe and have it started elevated at the next logon.
+pub fn set_autostart(enable: bool, dir: &Path) -> Result<()> {
+    let out = if enable {
+        let exe = std::env::current_exe()?;
+        let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+        if !lower(&exe).starts_with(lower(&known_folder(&FOLDERID_ProgramFiles)?)) {
+            bail!("自動起動は Program Files に置いた exe でだけ登録できます（今は {}）", exe.display());
+        }
+        let xml = task_xml(&current_user_sid()?, &exe.to_string_lossy());
+        // schtasks reads the definition as UTF-16 with a BOM.
+        let bytes: Vec<u8> = std::iter::once(0xFEFF).chain(xml.encode_utf16()).flat_map(u16::to_le_bytes).collect();
+        let file = dir.join("autostart.xml");
+        std::fs::write(&file, bytes)?;
+        let out = schtasks(&["/Create", "/F", "/TN", TASK_NAME, "/XML", &file.to_string_lossy()]);
+        let _ = std::fs::remove_file(&file);
+        out?
+    } else {
+        schtasks(&["/Delete", "/F", "/TN", TASK_NAME])?
+    };
+    if !out.status.success() {
+        bail!("schtasks: {}", oem_text(&out.stderr).trim());
+    }
+    Ok(())
+}
+
+fn task_xml(user_sid: &str, exe: &str) -> String {
+    let exe = exe.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <Triggers><LogonTrigger><UserId>{user_sid}</UserId></LogonTrigger></Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{user_sid}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>HighestAvailable</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>5</Priority>
+  </Settings>
+  <Actions Context="Author"><Exec><Command>{exe}</Command><Arguments>--background</Arguments></Exec></Actions>
+</Task>
+"#
+    )
+}
+
+fn current_user_sid() -> Result<String> {
+    let mut token = null_mut();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
+        bail!("OpenProcessToken: {}", std::io::Error::last_os_error());
+    }
+    let (mut buf, mut n) = (vec![0u8; 256], 0);
+    let ok = unsafe { GetTokenInformation(token, TokenUser, buf.as_mut_ptr().cast(), buf.len() as u32, &mut n) };
+    unsafe { CloseHandle(token) };
+    if ok == 0 {
+        bail!("GetTokenInformation: {}", std::io::Error::last_os_error());
+    }
+    let user = unsafe { &*buf.as_ptr().cast::<TOKEN_USER>() };
+    sid_string(user.User.Sid)
+}
+
+/// Console tools write in the OEM code page.
+fn oem_text(bytes: &[u8]) -> String {
+    if bytes.is_empty() {
+        return String::new();
+    }
+    let len = unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), bytes.len() as i32, null_mut(), 0) };
+    let mut text = vec![0u16; len.max(0) as usize];
+    unsafe { MultiByteToWideChar(CP_OEMCP, 0, bytes.as_ptr(), bytes.len() as i32, text.as_mut_ptr(), len) };
+    String::from_utf16_lossy(&text)
 }
 
 struct SecurityDescriptor(*mut core::ffi::c_void, u32);
@@ -113,16 +207,20 @@ fn owner_sid(path: &[u16]) -> Result<String> {
     if err != 0 {
         bail!("GetNamedSecurityInfo: {}", std::io::Error::from_raw_os_error(err as i32));
     }
-    let mut s = null_mut();
-    let converted = unsafe { ConvertSidToStringSidW(owner, &mut s) };
+    let sid = sid_string(owner);
     unsafe { LocalFree(sd) };
-    if converted == 0 {
+    sid
+}
+
+fn sid_string(sid: PSID) -> Result<String> {
+    let mut s = null_mut();
+    if unsafe { ConvertSidToStringSidW(sid, &mut s) } == 0 {
         bail!("ConvertSidToStringSid: {}", std::io::Error::last_os_error());
     }
     let len = (0..).take_while(|&i| unsafe { *s.add(i) } != 0).count();
-    let sid = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(s, len) });
+    let text = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(s, len) });
     unsafe { LocalFree(s.cast()) };
-    Ok(sid)
+    Ok(text)
 }
 
 struct Handle(usize);

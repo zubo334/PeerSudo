@@ -16,12 +16,13 @@ base64.workspace = true
 eframe = "0.33"
 hex.workspace = true
 peersudo-protocol.workspace = true
+raw-window-handle = "0.6"
 reqwest.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 unicode-general-category = "1"
 
 [target."cfg(windows)".dependencies]
-windows = { version = "0.62", features = ["Security_Credentials_UI", "Win32_System_WinRT"] }
+windows = { version = "0.62", features = ["Data_Xml_Dom", "Security_Credentials_UI", "UI_Notifications", "Win32_System_WinRT"] }
 windows-future = "0.3"
-windows-sys = { workspace = true, features = ["Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { workspace = true, features = ["Win32_Graphics_Gdi", "Win32_Security_Cryptography", "Win32_System_Com", "Win32_System_LibraryLoader", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }

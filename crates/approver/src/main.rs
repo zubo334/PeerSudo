@@ -7,6 +7,7 @@
 #[cfg(not(windows))]
 compile_error!("peersudo-approver runs on Windows only");
 
+mod tray;
 mod win;
 
 use std::collections::{HashMap, HashSet};
@@ -17,8 +18,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use anyhow::{Context, Result};
 use eframe::egui::{self, FontFamily, RichText};
 use peersudo_protocol::{self as proto, ApprovalDecision, EnrollmentCandidate, Operation, PublicKey, Verdict};
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use peersudo_approver::approval::{self, HistoryEntry, Pending, Pin, Relay, Settings, reveal, summary};
+use peersudo_approver::icon;
 use win::TpmKey;
 
 const HISTORY_LIMIT: usize = 200;
@@ -57,16 +60,23 @@ struct App {
     state: Arc<Mutex<State>>,
     tab: Tab,
     selected: Option<String>,
-    seen: HashSet<String>,
     key: Option<PublicKey>,
     relay_input: String,
     label_input: String,
     token_input: String,
     confirm_delete: bool,
+    autostart: bool,
+    /// Started at logon: hide once eframe has shown the window after its first frame.
+    start_hidden: bool,
+    told_about_tray: bool,
 }
 
 fn main() -> eframe::Result {
     win::harden_dll_search();
+    let background = std::env::args().any(|a| a == "--background");
+    if tray::hand_over_to_running(background) {
+        return Ok(());
+    }
     let started = (|| -> Result<(PathBuf, Settings, Option<PublicKey>)> {
         let dir = win::state_dir()?;
         let settings = Settings::load(&dir)?;
@@ -74,7 +84,10 @@ fn main() -> eframe::Result {
         Ok((dir, settings, key))
     })();
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default().with_title("PeerSudo 承認").with_inner_size([560.0, 680.0]),
+        viewport: egui::ViewportBuilder::default()
+            .with_title("PeerSudo 承認")
+            .with_inner_size([560.0, 680.0])
+            .with_icon(egui::IconData { rgba: icon::rgba(64, false), width: 64, height: 64 }),
         ..Default::default()
     };
     eframe::run_native(
@@ -82,8 +95,15 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             cc.egui_ctx.set_fonts(fonts());
+            if let Ok(RawWindowHandle::Win32(window)) = cc.window_handle().map(|h| h.as_raw()) {
+                tray::start(window.hwnd.get());
+            }
             Ok(match started {
-                Ok((dir, settings, key)) => Box::new(App::new(cc.egui_ctx.clone(), dir, settings, key)) as Box<dyn eframe::App>,
+                Ok((dir, settings, key)) => {
+                    let mut app = App::new(cc.egui_ctx.clone(), dir, settings, key);
+                    app.start_hidden = background;
+                    Box::new(app) as Box<dyn eframe::App>
+                }
                 Err(e) => Box::new(Failed(format!("{e:#}"))),
             })
         }),
@@ -133,12 +153,14 @@ impl App {
             state,
             tab: Tab::Requests,
             selected: None,
-            seen: HashSet::new(),
             key,
             relay_input,
             label_input,
             token_input: String::new(),
             confirm_delete: false,
+            autostart: win::autostart_registered(),
+            start_hidden: false,
+            told_about_tray: false,
         }
     }
 
@@ -247,15 +269,22 @@ impl eframe::App for App {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         // Keeps the countdowns moving.
         ctx.request_repaint_after(Duration::from_secs(1));
+        // Closing hides the window; the tray icon opens it again or quits.
+        if ctx.input(|i| i.viewport().close_requested()) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
+            tray::hide_main();
+            if !std::mem::replace(&mut self.told_about_tray, true) {
+                tray::notify("PeerSudo 承認", "通知領域で動き続けます。終了するときは、アイコンを右クリックしてください。");
+            }
+        }
+        if std::mem::take(&mut self.start_hidden) {
+            tray::hide_main();
+        }
         let state = self.state.clone();
         let mut s = lock(&state);
         let decided: HashSet<&String> = s.settings.history.iter().map(|h| &h.request_id).collect();
         // The relay lists a request until the broker's receipt lands; do not offer it twice.
         let visible: Vec<Pending> = s.pending.iter().filter(|p| !decided.contains(&p.request_id)).cloned().collect();
-        let new = visible.iter().filter(|p| self.seen.insert(p.request_id.clone())).count();
-        if new > 0 {
-            ctx.send_viewport_cmd(egui::ViewportCommand::RequestUserAttention(egui::UserAttentionType::Critical));
-        }
         egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 for (tab, name) in [(Tab::Requests, "要求"), (Tab::History, "履歴"), (Tab::Setup, "設定")] {
@@ -379,6 +408,20 @@ impl App {
         }
         ui.separator();
 
+        ui.heading("起動");
+        let mut autostart = self.autostart;
+        if ui.checkbox(&mut autostart, "ログオン時に起動して、通知領域で待つ").changed() {
+            match win::set_autostart(autostart, &self.dir) {
+                Ok(()) => {
+                    self.autostart = autostart;
+                    s.notice = Some((if autostart { "登録しました。" } else { "外しました。" }.into(), false));
+                }
+                Err(e) => s.notice = Some((format!("変えられませんでした: {e:#}"), true)),
+            }
+        }
+        ui.label(RichText::new("タスク スケジューラに、最上位の特権で動くタスク「PeerSudo Approver」を作ります。").small().weak());
+        ui.separator();
+
         ui.heading("承認用の鍵");
         match self.key {
             None => {
@@ -453,6 +496,7 @@ fn history(ui: &mut egui::Ui, s: &State) {
 
 fn poll(state: &Mutex<State>, ctx: &egui::Context) {
     let mut relay: Option<Relay> = None;
+    let mut seen = HashSet::new();
     loop {
         let settings = lock(state).settings.clone();
         let url = settings.relay_url.trim_end_matches('/');
@@ -467,6 +511,7 @@ fn poll(state: &Mutex<State>, ctx: &egui::Context) {
                 Err(e) => (Vec::new(), Some(format!("Relay に接続できません。Tailnet に接続しているか確認してください。\n{e:#}"))),
             },
         };
+        notify_new(&pending, error.as_ref(), &settings, &mut seen);
         let known = lock(state).outcomes.clone();
         let mut outcomes = HashMap::new();
         for h in settings.history.iter().take(20).filter(|h| known.get(&h.request_id).is_none_or(|(_, done)| !done)) {
@@ -488,6 +533,29 @@ fn poll(state: &Mutex<State>, ctx: &egui::Context) {
         drop(s);
         ctx.request_repaint();
         std::thread::sleep(Duration::from_secs(3));
+    }
+}
+
+/// Updates the tray's status line, and shows one Windows notification per poll
+/// for requests not seen before, whether or not the window is open.
+fn notify_new(pending: &[Pending], error: Option<&String>, settings: &Settings, seen: &mut HashSet<String>) {
+    let decided: HashSet<&String> = settings.history.iter().map(|h| &h.request_id).collect();
+    let waiting: Vec<&Pending> = pending.iter().filter(|p| !decided.contains(&p.request_id)).collect();
+    let status = match error {
+        Some(_) if settings.relay_url.is_empty() => "Relay が未設定".to_string(),
+        Some(_) => "Relay に接続できません".to_string(),
+        None => format!("承認待ち {} 件", waiting.len()),
+    };
+    tray::set_status(&status, !waiting.is_empty());
+    let fresh: Vec<String> = waiting
+        .into_iter()
+        .filter(|p| seen.insert(p.request_id.clone()))
+        .map(|p| format!("{}: {}", p.pin.host_id, summary(&p.request.operation)))
+        .collect();
+    match fresh.as_slice() {
+        [] => {}
+        [one] => tray::notify("承認待ちの要求", one),
+        many => tray::notify(&format!("承認待ちの要求が {} 件", many.len()), &many.join("\n")),
     }
 }
 

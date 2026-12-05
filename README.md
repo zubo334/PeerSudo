@@ -366,6 +366,24 @@ cargo build --release -p peersudo-approver
 Copy-Item target\release\peersudo-approver.exe 'C:\Program Files\PeerSudo\'   # 管理者のシェルで
 ```
 
+ウィンドウを閉じても終わらず、通知領域のアイコン（青地に白いチェック）で待つ。
+- アイコンにマウスを載せると状態（承認待ちの件数、Relay につながらないこと）が出る。右クリックで「開く」と「終了」。
+- 承認待ちがある間は、アイコンにオレンジの点が付く。
+- 新しい要求が届くと Windows の通知を出す。応答不可（Do not disturb）の間もバナーが出ないだけで通知センターに残り、クリックするとウィンドウが開く。
+- 通知に要るアプリの ID（`PeerSudo.Approver`）は、起動のたびに `HKCU\Software\Classes\AppUserModelId` に登録する。エージェントも書き換えられる場所だが、変えられるのは通知に出る名前だけ。
+- 起動済みのときにもう一度起動すると、動いている方のウィンドウが開く。
+
+「設定」の「ログオン時に起動して、通知領域で待つ」で、タスク スケジューラにタスク「PeerSudo Approver」を作る。その利用者のログオン時に、最上位の特権でウィンドウを出さずに起動する。
+登録できるのは Program Files の下に置いた exe だけ。タスクの定義を書き換えられるのは Administrators と SYSTEM だけで、利用者本人には読み取りしか許されない。
+
+入れ替えるときは、止めてから少し待つ（止めた直後は exe がまだ使用中になることがある）。
+
+```powershell
+Stop-Process -Name peersudo-approver; Start-Sleep 2
+Copy-Item target\release\peersudo-approver.exe 'C:\Program Files\PeerSudo\'
+schtasks /Run /TN "PeerSudo Approver"
+```
+
 Windows Hello の WebAuthn（パスキー）を使わなかったのは、その資格情報がアプリに縛られず、同じ利用者のどのプロセスからでも署名を求められるため。
 Hello の画面には何に署名するかが出ないので、エージェントが自分の要求への署名を紛れ込ませられる。
 
@@ -387,4 +405,3 @@ Rust 側のテストはファイルと出力を比べるので、プロトコル
 - Relay の WebSocket / SSE（今はポーリング）
 - Android Key Attestation（broker は端末の鍵の保護を遠隔で確かめられない）
 - iOS のプッシュ通知（APNs）
-- PC の承認アプリのバックグラウンド実行と通知（今は開いている間だけ Relay を確認する）
