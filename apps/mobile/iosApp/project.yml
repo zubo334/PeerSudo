@@ -8,11 +8,22 @@ targets:
   PeerSudo:
     type: application
     platform: iOS
-    sources: [Sources]
+    sources:
+      - path: Sources
+        excludes: [PrivacyInfo.xcprivacy]
+      - path: Sources/PrivacyInfo.xcprivacy
+        buildPhase: resources
+    # A shared scheme, which `xcodebuild archive` needs.
+    scheme: {}
     info:
       path: Generated/Info.plist
       properties:
         CFBundleDisplayName: PeerSudo
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        # Only signatures, hashes and the system's TLS: exempt from export reporting.
+        ITSAppUsesNonExemptEncryption: false
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
         UILaunchScreen: {}
         CADisableMinimumFrameDurationOnPhone: true
         NSFaceIDUsageDescription: 承認・拒否と端末の登録に署名するために使います。
@@ -23,6 +34,13 @@ targets:
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: dev.peersudo.approver
+        MARKETING_VERSION: 0.1.2
+        # CI sets the build number, which App Store Connect needs to grow with each upload.
+        CURRENT_PROJECT_VERSION: 1
+        TARGETED_DEVICE_FAMILY: "1"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        # The team comes from the command line (APPLE_TEAM_ID in CI).
+        CODE_SIGN_STYLE: Automatic
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         FRAMEWORK_SEARCH_PATHS: $(inherited) $(SRCROOT)/../shared/build/xcode-frameworks/$(CONFIGURATION)/$(SDK_NAME)
         OTHER_LDFLAGS: $(inherited) -framework Shared
@@ -30,6 +48,8 @@ targets:
       - name: Build Kotlin framework
         basedOnDependencyAnalysis: false
         script: |
+          # CI's signing job gets the framework from the job that built it, so Gradle never runs next to the signing key.
+          if [ "$KOTLIN_FRAMEWORK_PREBUILT" = 1 ]; then exit 0; fi
           export JAVA_HOME="${JAVA_HOME:-$(/usr/libexec/java_home -v 17+)}"
           cd "$SRCROOT/.."
           sh ./gradlew :shared:embedAndSignAppleFrameworkForXcode

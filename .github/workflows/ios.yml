@@ -7,7 +7,16 @@ on:
       - specs/test-vectors/**
       - .github/workflows/ios.yml
   workflow_dispatch:
+    inputs:
+      testflight:
+        description: Sign the app and upload it to TestFlight
+        type: boolean
+        default: false
 
+permissions:
+  contents: read
+
+# Actions are pinned to commits: the TestFlight job holds an App Store Connect key with the Admin role.
 jobs:
   build:
     # Kotlin/Native links iOS frameworks, and Xcode builds the app, only on macOS.
@@ -17,13 +26,15 @@ jobs:
       run:
         working-directory: apps/mobile
     steps:
-      - uses: actions/checkout@v5
-      - uses: actions/setup-java@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@b6effb05e454b25005698d916606bdc6ffcbf961 # v5
         with:
           distribution: temurin
           java-version: 21
-      - uses: gradle/actions/setup-gradle@v5
-      - uses: actions/cache@v4
+      - uses: gradle/actions/setup-gradle@0723195856401067f7a2779048b490ace7a47d7c # v5
+      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
         with:
           path: ~/.konan
           key: konan-${{ hashFiles('apps/mobile/build.gradle.kts', 'apps/mobile/gradle/wrapper/gradle-wrapper.properties') }}
@@ -49,7 +60,65 @@ jobs:
           cp -R build/Release-iphoneos/PeerSudo.app Payload/
           zip -qry PeerSudo-unsigned.ipa Payload
 
-      - uses: actions/upload-artifact@v5
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
         with:
           name: PeerSudo-unsigned-ipa
           path: apps/mobile/iosApp/PeerSudo-unsigned.ipa
+
+      # Only the static Kotlin framework goes to the signing job: linking it runs no code there.
+      - uses: actions/upload-artifact@330a01c490aca151604b8cf639adc76d48f6c5d4 # v5
+        with:
+          name: kotlin-framework
+          path: apps/mobile/shared/build/xcode-frameworks
+
+  testflight:
+    needs: build
+    if: inputs.testflight
+    runs-on: macos-latest
+    timeout-minutes: 30
+    defaults:
+      run:
+        working-directory: apps/mobile/iosApp
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@634f93cb2916e3fdff6788551b99b062d0335ce0 # v5
+        with:
+          name: kotlin-framework
+          path: apps/mobile/shared/build/xcode-frameworks
+
+      - name: Generate the Xcode project
+        run: |
+          brew install xcodegen
+          xcodegen
+
+      - name: Sign and upload to App Store Connect
+        env:
+          ASC_KEY: ${{ secrets.ASC_KEY }}
+          ASC_KEY_ID: ${{ vars.ASC_KEY_ID }}
+          ASC_ISSUER_ID: ${{ vars.ASC_ISSUER_ID }}
+          APPLE_TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+          KOTLIN_FRAMEWORK_PREBUILT: 1
+        run: |
+          key="$RUNNER_TEMP/AuthKey.p8"
+          trap 'rm -f "$key"' EXIT
+          (umask 077 && printf '%s\n' "$ASC_KEY" > "$key")
+          auth=(-allowProvisioningUpdates -authenticationKeyPath "$key" -authenticationKeyID "$ASC_KEY_ID" -authenticationKeyIssuerID "$ASC_ISSUER_ID")
+          xcodebuild archive -project PeerSudo.xcodeproj -scheme PeerSudo -configuration Release \
+            -destination generic/platform=iOS -archivePath "$RUNNER_TEMP/PeerSudo.xcarchive" \
+            DEVELOPMENT_TEAM="$APPLE_TEAM_ID" CURRENT_PROJECT_VERSION="$GITHUB_RUN_NUMBER" "${auth[@]}"
+          cat > "$RUNNER_TEMP/ExportOptions.plist" <<EOF
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>upload</string>
+            <key>teamID</key><string>$APPLE_TEAM_ID</string>
+            <key>signingStyle</key><string>automatic</string>
+          </dict>
+          </plist>
+          EOF
+          xcodebuild -exportArchive -archivePath "$RUNNER_TEMP/PeerSudo.xcarchive" \
+            -exportOptionsPlist "$RUNNER_TEMP/ExportOptions.plist" -exportPath "$RUNNER_TEMP/export" "${auth[@]}"
