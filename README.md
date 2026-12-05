@@ -11,7 +11,6 @@ peersudo run -- whoami.exe /groups
 peersudo invoke -c "Restart-Service sshd"
 ```
 
-設計の経緯は `6b0fcd1a-6b7c-83e8-a8f1-b4c229b48ac2.json`（ChatGPT での設計検討）にあり、v0.1 の仕様は Phase 12 にある。
 メッセージの形式は `specs/protocol.cddl` に書いた。
 
 ## 構成
