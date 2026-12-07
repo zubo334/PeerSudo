@@ -14,6 +14,8 @@ kotlin {
         }
         minSdk = 30
         withHostTest {}
+        // res/font: the bundled fonts, which the iOS app copies too.
+        androidResources { enable = true }
     }
 
     listOf(iosArm64(), iosSimulatorArm64()).forEach {
@@ -29,6 +31,7 @@ kotlin {
             implementation("org.jetbrains.compose.foundation:foundation:1.13.0")
             implementation("org.jetbrains.compose.ui:ui:1.13.0")
             implementation("org.jetbrains.compose.material3:material3:1.13.0")
+            implementation("org.jetbrains.androidx.navigationevent:navigationevent-compose:1.1.0")
             implementation("org.jetbrains.kotlinx:kotlinx-coroutines-core:1.11.0")
             implementation("org.jetbrains.kotlinx:kotlinx-serialization-json:1.13.0")
             implementation("io.ktor:ktor-client-core:3.6.2")

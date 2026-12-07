@@ -13,6 +13,9 @@ targets:
         excludes: [PrivacyInfo.xcprivacy]
       - path: Sources/PrivacyInfo.xcprivacy
         buildPhase: resources
+      # The fonts the shared UI uses (Fonts.ios.kt), kept once for both apps.
+      - path: ../shared/src/androidMain/res/font
+        buildPhase: resources
     # A shared scheme, which `xcodebuild archive` needs.
     scheme: {}
     # TestFlight and App Store builds use the production APNs; the profile must allow it.
@@ -29,6 +32,8 @@ targets:
         # Only signatures, hashes and the system's TLS: exempt from export reporting.
         ITSAppUsesNonExemptEncryption: false
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        # The screens are always light; this keeps the status bar dark on them.
+        UIUserInterfaceStyle: Light
         UILaunchScreen: {}
         CADisableMinimumFrameDurationOnPhone: true
         NSFaceIDUsageDescription: 承認・拒否と端末の登録に署名するために使います。
