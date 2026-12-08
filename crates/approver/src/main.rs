@@ -137,8 +137,8 @@ fn fonts() -> egui::FontDefinitions {
 struct Failed(String);
 
 impl eframe::App for Failed {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.colored_label(ui.visuals().error_fg_color, "起動できませんでした");
             ui.label(&self.0);
         });
@@ -276,7 +276,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        let ctx = ui.ctx().clone();
         // Keeps the countdowns moving.
         ctx.request_repaint_after(Duration::from_secs(1));
         // Closing hides the window; the tray icon opens it again or quits.
@@ -296,7 +297,7 @@ impl eframe::App for App {
         // The relay lists a request until the broker's receipt lands; do not offer it twice.
         let visible: Vec<Pending> =
             s.pending.iter().filter(|p| !decided.contains(&p.request_id) && seconds_left(p) > 0).cloned().collect();
-        egui::TopBottomPanel::top("tabs").show(ctx, |ui| {
+        egui::Panel::top("tabs").show(ui, |ui| {
             ui.horizontal(|ui| {
                 for (tab, name) in [(Tab::Requests, "要求"), (Tab::History, "履歴"), (Tab::Setup, "設定")] {
                     ui.selectable_value(&mut self.tab, tab, RichText::new(name).size(16.0));
@@ -304,7 +305,7 @@ impl eframe::App for App {
             });
         });
         if s.busy || s.notice.is_some() {
-            egui::TopBottomPanel::bottom("notice").show(ctx, |ui| {
+            egui::Panel::bottom("notice").show(ui, |ui| {
                 ui.horizontal_wrapped(|ui| {
                     if s.busy {
                         ui.spinner();
@@ -316,7 +317,7 @@ impl eframe::App for App {
                 });
             });
         }
-        egui::CentralPanel::default().show(ctx, |ui| {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().auto_shrink(false).show(ui, |ui| match self.tab {
                 Tab::Requests => self.requests(ui, &mut s, &visible),
                 Tab::History => history(ui, &s),

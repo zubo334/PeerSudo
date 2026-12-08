@@ -1,12 +1,12 @@
 # peersudo-relay for Linux. Build context: the repository root (see .dockerignore).
-FROM rust:1-bookworm AS build
+FROM rust:1-trixie AS build
 WORKDIR /src
 COPY . .
 RUN cargo build --release --locked -p peersudo-relay
 
-FROM debian:bookworm-slim
+FROM debian:trixie-slim
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libssl3 \
+    && apt-get install -y --no-install-recommends ca-certificates libssl3t64 \
     && rm -rf /var/lib/apt/lists/* \
     && mkdir /data && chown 65532:65532 /data
 COPY --from=build /src/target/release/peersudo-relay /usr/local/bin/

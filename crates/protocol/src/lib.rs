@@ -5,11 +5,11 @@
 
 use std::fmt;
 
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit, Mac};
 use minicbor::{Decode, Decoder, Encode, Encoder};
 use p256::ecdsa::signature::{Signer, Verifier};
 use p256::ecdsa::{Signature, SigningKey, VerifyingKey};
-use rand_core::{OsRng, RngCore};
+use p256::elliptic_curve::Generate;
 use sha2::{Digest, Sha256};
 
 pub use p256::ecdsa::{SigningKey as PrivateKey, VerifyingKey as PublicKey};
@@ -60,21 +60,21 @@ pub fn sha256(data: &[u8]) -> Hash {
 
 /// Key ID = SHA-256 of the SEC1 uncompressed public key point.
 pub fn key_id(key: &VerifyingKey) -> Hash {
-    sha256(key.to_encoded_point(false).as_bytes())
+    sha256(key.to_sec1_point(false).as_bytes())
 }
 
 pub fn public_key_bytes(key: &VerifyingKey) -> Vec<u8> {
-    key.to_encoded_point(false).as_bytes().to_vec()
+    key.to_sec1_point(false).as_bytes().to_vec()
 }
 
 pub fn random_id() -> Id {
     let mut id = [0; 16];
-    OsRng.fill_bytes(&mut id);
+    getrandom::fill(&mut id).expect("the system's random source failed");
     id
 }
 
 pub fn generate_key() -> SigningKey {
-    SigningKey::random(&mut OsRng)
+    SigningKey::generate()
 }
 
 /// Request lifecycle states, as reported in signed receipts.
@@ -536,7 +536,7 @@ impl EnrollmentCandidate {
 }
 
 fn pairing_mac(secret: &[u8], public_key: &[u8]) -> Hmac<Sha256> {
-    let mac = <Hmac<Sha256> as Mac>::new_from_slice(secret).expect("HMAC takes keys of any length");
+    let mac = <Hmac<Sha256> as KeyInit>::new_from_slice(secret).expect("HMAC takes keys of any length");
     mac.chain_update(public_key)
 }
 

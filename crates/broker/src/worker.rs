@@ -478,9 +478,17 @@ fn open_directory(path: &str) -> Result<File, String> {
 
 fn hash(file: &File) -> Result<[u8; 32], String> {
     let mut reader = file;
+    reader.seek(SeekFrom::Start(0)).map_err(|e| e.to_string())?;
     let mut hasher = Sha256::new();
-    reader.seek(SeekFrom::Start(0)).and_then(|_| io::copy(&mut reader, &mut hasher)).map_err(|e| e.to_string())?;
-    Ok(hasher.finalize().into())
+    let mut buf = vec![0; 64 * 1024];
+    loop {
+        match reader.read(&mut buf) {
+            Ok(0) => return Ok(hasher.finalize().into()),
+            Ok(n) => hasher.update(&buf[..n]),
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
 }
 
 /// The path Windows resolves the open handle to, without the `\\?\` prefix.

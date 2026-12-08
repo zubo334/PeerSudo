@@ -130,8 +130,8 @@ fn fonts() -> egui::FontDefinitions {
 struct Failed(String);
 
 impl eframe::App for Failed {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
             ui.colored_label(ui.visuals().error_fg_color, "起動できませんでした");
             ui.label(&self.0);
         });
@@ -275,8 +275,8 @@ impl App {
 }
 
 impl eframe::App for App {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        egui::CentralPanel::default().show(ctx, |ui| {
+    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        egui::CentralPanel::default().show(ui, |ui| {
             egui::ScrollArea::vertical().show(ui, |ui| {
                 ui.heading(format!("{}（{}）", self.config.host_id, self.config.deployment_id));
                 if let Some((text, is_error)) = &self.notice {
