@@ -24,7 +24,7 @@ android {
     defaultConfig {
         applicationId = "dev.peersudo.approver"
         minSdk = 30
-        targetSdk = 36
+        targetSdk = 37
         versionCode = 5
         versionName = "0.1.4"
     }
