@@ -82,6 +82,13 @@ CREATE INDEX IF NOT EXISTS messages_by_request ON messages (request_id, kind);
 CREATE TABLE IF NOT EXISTS devices (id TEXT PRIMARY KEY, token TEXT NOT NULL, updated_at INTEGER NOT NULL);
 ";
 
+/// A candidate is only needed while a device is being enrolled.
+const CANDIDATE_TTL: u64 = 60 * 60;
+
+fn drop_old_candidates(db: &Connection, now: u64) -> rusqlite::Result<usize> {
+    db.execute("DELETE FROM messages WHERE kind = 'candidate' AND received_at <= ?1", [now.saturating_sub(CANDIDATE_TTL)])
+}
+
 #[derive(Deserialize)]
 struct Body {
     message: String,
@@ -193,13 +200,19 @@ fn store(app: &App, kind: Kind, path_id: Option<&str>, body: Body) -> ApiResult<
     {
         return Err(bad("request id in the path does not match the message"));
     }
-    let inserted = lock(&app.db)
-        .execute(
+    let inserted = {
+        let db = lock(&app.db);
+        // Otherwise a resent candidate with the same bytes would be ignored as a duplicate of an expired one.
+        if matches!(kind, Kind::Candidate) {
+            drop_old_candidates(&db, now_unix()).map_err(internal)?;
+        }
+        db.execute(
             "INSERT OR IGNORE INTO messages (digest, kind, request_id, expires_at, terminal, message, received_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![proto::sha256(&bytes), kind.as_str(), r.request_id, r.expires_at, r.terminal, bytes, now_unix()],
         )
-        .map_err(internal)?;
+        .map_err(internal)?
+    };
     if inserted == 1 {
         // No subscribers is fine: clients fetch everything when they connect.
         match (kind, r.request_id) {
@@ -395,7 +408,10 @@ async fn main() -> anyhow::Result<()> {
         .route(
             "/v1/enrollment/candidates",
             post(|State(app): State<App>, Json(b): Json<Body>| async move { stored(&app, Kind::Candidate, None, b) })
-                .get(|State(db): State<Db>| async move { list(&db, Kind::Candidate, None) }),
+                .get(|State(db): State<Db>| async move {
+                    drop_old_candidates(&lock(&db), now_unix()).map_err(internal)?;
+                    list(&db, Kind::Candidate, None)
+                }),
         )
         .route("/v1/devices/{id}/notification", axum::routing::put(put_device))
         .layer(DefaultBodyLimit::max(64 * 1024))
@@ -405,4 +421,29 @@ async fn main() -> anyhow::Result<()> {
     eprintln!("relay listening on {}", args.listen);
     axum::serve(listener, app).await?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_old_candidates_are_dropped() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(SCHEMA).unwrap();
+        let now = 1_000_000;
+        for (digest, kind, received_at) in
+            [("old", "candidate", now - CANDIDATE_TTL), ("new", "candidate", now - CANDIDATE_TTL + 1), ("req", "request", 0)]
+        {
+            db.execute(
+                "INSERT INTO messages (digest, kind, message, received_at) VALUES (?1, ?2, x'00', ?3)",
+                params![digest, kind, received_at],
+            )
+            .unwrap();
+        }
+        assert_eq!(drop_old_candidates(&db, now).unwrap(), 1);
+        let mut stmt = db.prepare("SELECT digest FROM messages ORDER BY digest").unwrap();
+        let left: Vec<String> = stmt.query_map([], |r| r.get(0)).unwrap().map(Result::unwrap).collect();
+        assert_eq!(left, ["new", "req"]);
+    }
 }
